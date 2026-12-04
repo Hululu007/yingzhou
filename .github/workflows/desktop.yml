@@ -87,7 +87,8 @@ jobs:
               throw "$($file.FileName) has fixed versions $($file.FileVersionRaw), $($file.ProductVersionRaw), expected $expected"
             }
           }
-          if ($client.ProductVersion -ne $release -or $setup.ProductVersion -ne $public) {
+          # Inno Setup pads its display version string with spaces in the PE resource.
+          if ($client.ProductVersion -ne $release -or $setup.ProductVersion.TrimEnd() -ne $public) {
             throw "Unexpected public versions: client $($client.ProductVersion), setup $($setup.ProductVersion)"
           }
 
