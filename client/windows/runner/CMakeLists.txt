@@ -20,17 +20,21 @@ add_executable(${BINARY_NAME} WIN32
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})
 
-# Add preprocessor definitions for the build version.
-target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION=\"${FLUTTER_VERSION}\"")
-target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MAJOR=${FLUTTER_VERSION_MAJOR}")
-target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MINOR=${FLUTTER_VERSION_MINOR}")
-if(FLUTTER_VERSION_PATCH GREATER 65535)
-  set(WINDOWS_PATCH 65535)
-else()
-  set(WINDOWS_PATCH ${FLUTTER_VERSION_PATCH})
+# The public version string keeps the decimal digits used by the update channel.
+# Windows compares four 16-bit integers. Start the new scheme above the old
+# 0.4.65535.13 and split the increasing Flutter build number across two words.
+if(FLUTTER_VERSION_BUILD GREATER 4294967295)
+  message(FATAL_ERROR "Windows file versions support build numbers up to 4294967295")
 endif()
-target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_PATCH=${WINDOWS_PATCH}")
-target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTTER_VERSION_BUILD}")
+math(EXPR WINDOWS_BUILD_HIGH "${FLUTTER_VERSION_BUILD} >> 16")
+math(EXPR WINDOWS_BUILD_LOW "${FLUTTER_VERSION_BUILD} & 65535")
+target_compile_definitions(${BINARY_NAME} PRIVATE
+  "FLUTTER_VERSION=\"${FLUTTER_VERSION}\""
+  "FLUTTER_VERSION_MAJOR=1"
+  "FLUTTER_VERSION_MINOR=0"
+  "FLUTTER_VERSION_PATCH=${WINDOWS_BUILD_HIGH}"
+  "FLUTTER_VERSION_BUILD=${WINDOWS_BUILD_LOW}"
+)
 
 # Disable Windows macros that collide with C++ standard library functions.
 target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")

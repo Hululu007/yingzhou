@@ -73,9 +73,23 @@ jobs:
         shell: bash
         run: bash tools/package-desktop.sh
 
-      - name: Check both packages exist
-        shell: bash
-        run: ls -la dist/yingzhou-windows-x64.zip dist/yingzhou-windows-x64-setup.exe
+      - name: Check Windows packages and versions
+        shell: pwsh
+        run: |
+          Get-Item dist/yingzhou-windows-x64.zip
+          $release = (Select-String '^version:\s*(\S+)' client/pubspec.yaml).Matches[0].Groups[1].Value
+          $public, $build = $release -split '\+', 2
+          $expected = [version]::new(1, 0, ([uint32]$build -shr 16), ([uint32]$build -band 65535))
+          $client = (Get-Item client/build/windows/x64/runner/Release/yingzhou.exe).VersionInfo
+          $setup = (Get-Item dist/yingzhou-windows-x64-setup.exe).VersionInfo
+          foreach ($file in $client, $setup) {
+            if ($file.FileVersionRaw -ne $expected -or $file.ProductVersionRaw -ne $expected) {
+              throw "$($file.FileName) has fixed versions $($file.FileVersionRaw), $($file.ProductVersionRaw), expected $expected"
+            }
+          }
+          if ($client.ProductVersion -ne $release -or $setup.ProductVersion -ne $public) {
+            throw "Unexpected public versions: client $($client.ProductVersion), setup $($setup.ProductVersion)"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -155,6 +169,7 @@ jobs:
           # One retry: Gradle fetches from the plugin portal and Maven Central, which fail now and then
           # (v0.3.0's first build lost its APKs to a portal outage).
           flutter build apk --release --split-per-abi || { echo "Build failed; retrying once in 60 s"; sleep 60; flutter build apk --release --split-per-abi; }
+          (cd android && ./gradlew :app:testReleaseUnitTest --console=plain)
           mkdir -p ../dist
           cd build/app/outputs/flutter-apk
           for abi in arm64-v8a armeabi-v7a x86_64; do cp "app-$abi-release.apk" "../../../../../dist/yingzhou-android-$abi.apk"; done
@@ -209,6 +224,12 @@ jobs:
           ls -la dist/yingzhou-linux-x64.tar.gz dist/yingzhou-linux-x64.deb
           tar -tzf dist/yingzhou-linux-x64.tar.gz | grep -E '^yingzhou/(yingzhou|engine/jre/bin/java|install-desktop-entry.sh|share/applications/.*\.desktop)$'
           dpkg-deb --contents dist/yingzhou-linux-x64.deb | grep -E ' \./(usr/bin/yingzhou|opt/yingzhou/yingzhou|usr/share/applications/.*\.desktop)'
+          release="$(awk '/^version:/ { print $2; exit }' client/pubspec.yaml)"
+          public="${release%+*}"
+          version="$(dpkg-deb --field dist/yingzhou-linux-x64.deb Version)"
+          [[ "$version" == "${release##*+}+${public/-/\~}" ]]
+          # The last public package to use the bare release version in DEBIAN/control.
+          dpkg --compare-versions "$version" gt 0.4.146825098
 
       # apt resolves the package's dependencies: what a user's `apt install ./yingzhou-linux-x64.deb` does.
       - name: Install the .deb
