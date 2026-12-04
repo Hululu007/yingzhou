@@ -62,6 +62,37 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   }
 
+  testWidgets('switching backend reloads the local subtitle and matches new audio IDs after new tracks arrive', (tester) async {
+    final fake = FakePlayer()..audioTracks = [const AudioTrack('1', '普通话', 'zh'), const AudioTrack('2', '英语', 'en')];
+    final media = fake.backend().player;
+    final tracks = PlayerTracks(
+      player: media,
+      client: EngineClient(Uri.parse('http://example.org'), httpClient: fakeEngine()),
+      settings: MemorySettings(),
+      pickFile: (_, _) async => (name: '本地.srt', bytes: Uint8List.fromList([1, 2, 3])),
+    );
+    tracks.opened(const []);
+    await media.open(Media('https://example.org/stream'));
+    await pass(tester, const Duration(milliseconds: 300));
+    await tracks.loadFile();
+    await tracks.selectAudio(tracks.audioTracks.last, announce: false);
+    await tracks.setDelay(1.5);
+    final token = tracks.prepareReopen();
+    final priorCount = fake.subtitleChoices.length;
+    tracks.finishReopen(token);
+    expect(fake.subtitleChoices, hasLength(priorCount), reason: 'the previous decoder still exposes its list');
+    fake.audioTracks = [const AudioTrack('999', 'English', 'en'), const AudioTrack('321', 'Chinese', 'zh')];
+    await media.open(Media('https://example.org/stream'));
+    await pass(tester, const Duration(milliseconds: 300));
+    expect(fake.subtitleChoices.last.data, isTrue);
+    expect(fake.subtitleChoices.last.id, contains('本地.srt'));
+    expect(fake.audioChoices.last.id, '999');
+    expect(tracks.selected, 'local:0');
+    expect(tracks.delay, 1.5);
+    tracks.dispose();
+    await media.dispose();
+  });
+
   Future<void> showControls(WidgetTester tester) async {
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: const Offset(600, 300));

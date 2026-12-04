@@ -10,6 +10,7 @@ import '../engine/library_models.dart';
 import '../engine/line_probe.dart';
 import '../engine/source_finder.dart';
 import '../engine/vod_models.dart';
+import '../playback_preferences.dart';
 import '../ui/common.dart';
 import '../ui/device_form.dart';
 import '../ui/episode_buttons.dart';
@@ -18,6 +19,7 @@ import '../ui/tv/tv_focus.dart';
 import 'browse_page.dart' show FolderPage, errorText;
 import 'download_sheet.dart';
 import 'line_probe_settings.dart';
+import 'playback_options.dart';
 import 'player_page.dart';
 
 void openDetail(BuildContext context, VodCard vod) {
@@ -310,7 +312,15 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  Future<void> _play(VodDetail detail, int line, int episode, {Duration? start}) async {
+  Future<void> _choosePlayer(VodDetail detail) async {
+    final choice = await showPlaybackOptions(context, initial: PlaybackPreferences.load(AppScope.read(context).settings));
+    if (!mounted || choice == null || !identical(_d, detail)) return;
+    final target = _playTarget(detail);
+    if (target == null) return;
+    await _play(detail, target.$1, target.$2, start: _resumePoint(detail)?.$3, choice: choice);
+  }
+
+  Future<void> _play(VodDetail detail, int line, int episode, {Duration? start, PlaybackChoice? choice}) async {
     // The line the probe found best, unless the user picked one here; then the probe of the episode played, if it
     // was not probed yet (「打开详情时先测线路」 off): the player takes its answers as they come.
     if (!_lineChosen) (line, episode) = _bestLine(detail, line, episode);
@@ -321,7 +331,15 @@ class _DetailPageState extends State<DetailPage> {
         ? null
         : PlayerSources(finder: _ensureFinder(), auto: !_picked && _changeable(detail.site), onSwitched: _switchedInPlayer);
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => PlayerPage(detail: detail, line: line, episode: episode, startPosition: start, sources: sources),
+      builder: (_) => PlayerPage(
+        detail: detail,
+        line: line,
+        episode: episode,
+        startPosition: start,
+        sources: sources,
+        playbackOptions: choice?.options,
+        openExternal: choice?.external ?? false,
+      ),
     ));
     if (mounted) _loadLibrary();
   }
@@ -662,6 +680,13 @@ class _DetailPageState extends State<DetailPage> {
             // resolves episodes through the sites, which drives are not.
             if (!simple && _downloads.available == true && line != null && !d.site.startsWith('drive:'))
               DownloadButton(detail: d, line: _line, watcher: _downloads, episode: resume != null && resume.$1 == _line ? resume.$2 : 0),
+            if (_playTarget(d) != null)
+              OutlinedButton.icon(
+                key: const Key('detail-playback-options'),
+                onPressed: () => _choosePlayer(d),
+                icon: const Icon(Icons.video_settings_rounded),
+                label: const Text('选择播放器'),
+              ),
           ],
         ),
       ],

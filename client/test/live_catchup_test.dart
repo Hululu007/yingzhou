@@ -1,9 +1,16 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:tvbox_client/app_state.dart';
 import 'package:tvbox_client/engine/engine_client.dart';
 import 'package:tvbox_client/engine/live_models.dart';
 import 'package:tvbox_client/main.dart';
+import 'package:tvbox_client/playback_preferences.dart';
+import 'package:tvbox_client/player_backend.dart';
+import 'package:tvbox_client/settings.dart';
 
 import 'fake_engine.dart';
 import 'fake_player.dart';
@@ -18,7 +25,7 @@ void main() {
     }
   }
 
-  Future<void> openLive(WidgetTester tester) async {
+  Future<void> openLive(WidgetTester tester, {PlayerBackendFactory? backend, SettingsStore? store}) async {
     tester.view.physicalSize = const Size(1600, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -26,7 +33,7 @@ void main() {
     final engine = fakeEngine(hasConfig: true);
     await tester.pumpWidget(
       TvboxApp(
-        state: AppState(clientFactory: (url) => EngineClient(url, httpClient: engine), playerBackend: () => player.backend()),
+        state: AppState(clientFactory: (url) => EngineClient(url, httpClient: engine), settings: store, playerBackend: backend ?? () => player.backend()),
       ),
     );
     await pass(tester, const Duration(seconds: 1));
@@ -35,6 +42,106 @@ void main() {
   }
 
   String yesterday() => chinaDate(DateTime.now(), daysAgo: 1).substring(5);
+
+  testWidgets('a native live stream waits for video and retries a compatibility error once, on the same URL', (tester) async {
+    final session = _LiveSession();
+    await openLive(tester, backend: session.backend);
+    final opening = find.text('正在打开线路 1…');
+    expect(opening, findsOneWidget);
+    session.reportPosition(const Duration(seconds: 2));
+    await pass(tester, const Duration(milliseconds: 250));
+    expect(opening, findsOneWidget);
+    session.frames.add(null);
+    await pass(tester, const Duration(milliseconds: 250));
+    expect(opening, findsNothing);
+    session.fail(compatibility: true);
+    await pass(tester, const Duration(milliseconds: 500));
+    expect(session.kernels, [PlaybackKernel.auto, PlaybackKernel.mpv]);
+    expect(session.opened.last.uri, session.opened.first.uri);
+    session.fail(compatibility: true);
+    await pass(tester, const Duration(milliseconds: 250));
+    expect(session.opened, hasLength(2));
+    await tester.tap(find.text('普通台').first);
+    await pass(tester, const Duration(milliseconds: 500));
+    session.frames.add(null);
+    await tester.pump();
+    expect(session.current.playing, isTrue);
+    session.fail(compatibility: false);
+    await pass(tester, const Duration(milliseconds: 250));
+    expect(session.kernels, [PlaybackKernel.auto, PlaybackKernel.mpv, PlaybackKernel.auto]);
+    expect(find.text('线路 1 播放中断'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('a known video whose clock advances without a native frame gets one output fallback', (tester) async {
+    final session = _LiveSession();
+    await openLive(tester, backend: session.backend);
+    session.current = PlayerState(playing: true, width: 3840, height: 2160);
+    session.reportPosition(const Duration(seconds: 1));
+    session.reportPosition(const Duration(seconds: 2));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pump();
+    expect(session.kernels, [PlaybackKernel.auto, PlaybackKernel.mpv]);
+    expect(session.opened.last.uri, session.opened.first.uri);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pump();
+    expect(session.opened, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('switching a paused catch-up keeps its timestamp; returning to live opens at the live edge', (tester) async {
+    final session = _LiveSession();
+    await openLive(tester, backend: session.backend);
+    await tester.tap(find.widgetWithText(ChoiceChip, '昨天'));
+    await pass(tester, const Duration(milliseconds: 300));
+    await tester.tap(find.text('${yesterday()} 节目 2'));
+    await pass(tester, const Duration(milliseconds: 300));
+    final catchupUrl = session.opened.last.uri;
+    session.frames.add(null);
+    session.current = PlayerState(position: const Duration(minutes: 7), playing: false);
+    await pass(tester, const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(const Key('live-playback-options')));
+    await pass(tester, const Duration(milliseconds: 400));
+    await tester.tap(find.byKey(const Key('播放器-mpv')));
+    await tester.tap(find.byKey(const Key('playback-apply')));
+    await pass(tester, const Duration(milliseconds: 400));
+    expect(session.opened.last.uri, catchupUrl);
+    expect(session.opened.last.start, const Duration(minutes: 7));
+    expect(session.playOnOpen.last, isFalse);
+    await tester.tap(find.byKey(const Key('back-to-live')));
+    await pass(tester, const Duration(milliseconds: 300));
+    expect(session.opened.last.start, isNull);
+    expect(session.playOnOpen.last, isTrue);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('an external default plays the channel once and returning to the live tab does not relaunch it', (tester) async {
+    final store = MemorySettings();
+    await const PlaybackPreferences(externalByDefault: true).save(store);
+    const native = MethodChannel('yingzhou/native_player');
+    final launches = <Map>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method != 'openExternal') return null;
+      launches.add(call.arguments as Map);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+    await openLive(tester, store: store);
+    expect(launches.single['url'], 'https://cdn.test/live/a.m3u8');
+    await tester.tap(find.text('首页').first);
+    await pass(tester, const Duration(milliseconds: 300));
+    await tester.tap(find.text('直播').first);
+    await pass(tester, const Duration(milliseconds: 500));
+    expect(launches, hasLength(1));
+    expect(player.opened, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('a past programme of a channel with catch-up plays back with a seek bar; one click goes back to live', (tester) async {
     await openLive(tester);
@@ -104,4 +211,50 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
   });
+}
+
+class _LiveSession extends PlaybackSession {
+  final frames = StreamController<void>.broadcast();
+  final kernels = <PlaybackKernel>[];
+  final opened = <Media>[];
+  final playOnOpen = <bool>[];
+  var current = PlayerState();
+  var compatibleError = false;
+
+  PlayerBackend backend() => (player: Player(platformPlayer: this), view: const ColoredBox(color: Colors.black));
+
+  @override
+  PlayerState get state => current;
+  @override
+  bool get reportsFirstFrame => true;
+  @override
+  Stream<void> get firstFrame => frames.stream;
+  @override
+  bool get compatibilityFailure => compatibleError;
+  @override
+  PlaybackKernel get kernel => kernels.last;
+
+  void reportPosition(Duration position) => positionController.add(position);
+
+  void fail({required bool compatibility}) {
+    compatibleError = compatibility;
+    errorController.add('播放失败');
+  }
+
+  @override
+  Future<void> select(PlaybackPreferences options) async => kernels.add(options.kernel);
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    compatibleError = false;
+    opened.add(playable as Media);
+    playOnOpen.add(play);
+    current = PlayerState(playing: play);
+  }
+
+  @override
+  Future<void> dispose() async {
+    await frames.close();
+    await super.dispose();
+  }
 }

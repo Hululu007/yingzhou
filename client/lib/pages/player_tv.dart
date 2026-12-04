@@ -211,7 +211,7 @@ extension _PlayerTv on _PlayerPageState {
     final ui = _tvUi;
     final primary = FocusManager.instance.primaryFocus;
     // The buttons under an error (重试, 换线路): the D-pad walks them and OK presses.
-    if (_error != null && primary != null && primary != _focus) return KeyEventResult.ignored;
+    if ((_error != null || _externalOpen) && primary != null && primary != _focus) return KeyEventResult.ignored;
     if (primary != _focus) _focus.requestFocus();
 
     if (TvKeys.isLeft(key) || TvKeys.isRight(key)) {
@@ -235,6 +235,11 @@ extension _PlayerTv on _PlayerPageState {
   }
 
   void _tvPlayPause() {
+    if (_externalOpen) {
+      _options = _options.copyWith(externalByDefault: false);
+      unawaited(_reopenCurrent(play: true));
+      return;
+    }
     _player.playOrPause();
     _pokeControls();
   }
@@ -470,14 +475,22 @@ extension _PlayerTv on _PlayerPageState {
 
   // ------------------------------------------------------------------ 画面比例, 屏显时间
 
-  /// Only libmpv can be told another shape for the picture.
-  bool get _tvAspectSupported => _player.platform is NativePlayer || _player.platform is MpvProperties;
+  bool get _tvAspectSupported {
+    final platform = activePlaybackPlatform(_player);
+    return platform is NativePlayer || platform is MpvProperties || (platform is NativeVideoPlayer && defaultTargetPlatform == TargetPlatform.android);
+  }
 
   static const _tvAspects = [('-1', '原始'), ('16:9', '16:9'), ('4:3', '4:3'), ('2.35:1', '2.35:1')];
 
   void _tvSetAspect(String value) {
     _tvSet(() => _tvUi.aspect = value);
-    unawaited(setMpvProperty(_player, 'video-aspect-override', value));
+    unawaited(_applyTvAspect(value));
+  }
+
+  Future<void> _applyTvAspect(String value) {
+    final platform = activePlaybackPlatform(_player);
+    if (platform is NativeVideoPlayer) return platform.setAspect(value);
+    return setMpvProperty(_player, 'video-aspect-override', value);
   }
 
   void _tvSetClock(OsdClock clock) {
@@ -747,6 +760,8 @@ extension _PlayerTv on _PlayerPageState {
             chips([
               for (final c in OsdClock.values) TvChip(key: Key('tv-clock-${c.name}'), label: c.label, selected: _tvClock == c, onTap: () => _tvSetClock(c)),
             ]),
+            const SizedBox(height: 12),
+            chips([TvChip(key: const Key('tv-more-backend'), label: '切换播放器', icon: Icons.video_settings_rounded, onTap: _choosePlayback)]),
             if (_dev) ...[
               _tvSection(context, '开发者'),
               chips([

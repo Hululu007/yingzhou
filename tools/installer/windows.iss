@@ -30,6 +30,7 @@
 #else
   #define AppVersion ProductVersion
 #endif
+#define NumericVersion GetVersionNumbersString(SourceDir + "\" + AppExe)
 
 [Setup]
 ; Never change AppId: it is how an upgrade and the uninstaller find the installed copy.
@@ -39,7 +40,10 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher=Yingzhou contributors
 AppCopyright=Copyright (C) 2026 Yingzhou contributors. AGPL-3.0.
-VersionInfoVersion={#GetVersionNumbersString(SourceDir + "\" + AppExe)}
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductVersion={#NumericVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 VersionInfoDescription={#AppName} Setup
 
 DefaultDirName={autopf}\Yingzhou

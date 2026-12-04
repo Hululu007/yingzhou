@@ -27,7 +27,7 @@ class AppState extends ChangeNotifier {
     SettingsStore? settings,
     this._localEngine,
     this.waitStep = const Duration(milliseconds: 500),
-    this.playerBackend = mediaKitBackend,
+    this.playerBackend = createPlaybackBackend,
   }) : _settings = settings ?? MemorySettings() {
     // Read before the first connect writes the engine's address: that is how a first start is told.
     userMode = UserModeController(_settings)..addListener(notifyListeners);

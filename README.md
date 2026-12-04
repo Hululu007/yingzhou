@@ -61,7 +61,7 @@ TVBox 的订阅生态很大，能好好用它的地方却几乎只有安卓。�
 - 首页顶上直接切换订阅、仓库和站点
 
 **播放**
-- libmpv 内核，硬件解码；播放缓存让 m3u8 拖动进度条不再卡半天
+- Android 默认用 Media3（ExoPlayer）和原生 SurfaceView，可切到系统播放器、mpv 或第三方播放器。桌面使用 libmpv。播放缓存支持 m3u8 拖动进度。
 - 线路失效自动换线，带着进度接着播；手动选的线路不会被换走
 - 弹幕、外挂字幕与音轨（ASS 由 libass 渲染）
 - 离线下载、历史、收藏、续播
@@ -89,7 +89,7 @@ TVBox 的订阅生态很大，能好好用它的地方却几乎只有安卓。�
 | Android TV · 电视盒子 | `yingzhou-android-arm64-v8a.apk`；32 位的老盒子用 `armeabi-v7a` | ✅ 真机验证 |
 | Android 手机 · 平板（7.0 起） | 同上，一个安装包 | 🧪 只在模拟器上验证过 |
 | 引擎（NAS 等） | Docker 镜像 `ghcr.io/sa1koro/yingzhou-engine` | 🧪 CI 自检通过，未在 NAS 上验证 |
-| iOS | — | 计划中：纯客户端，连局域网或 NAS 上的引擎 |
+| iOS | — | AVPlayer 客户端已通过 Xcode 编译，使用远端引擎，尚待真机验证 |
 
 - Windows、macOS、Linux 的包里带着引擎和精简过的 Java 运行时，不用另装 Java（Linux 的播放器 libmpv 用系统的，装 deb 时 apt 会带上）。
 - Windows 版没有数字签名，第一次运行时 SmartScreen 可能拦一下，点「更多信息 → 仍要运行」。macOS 版是临时签名，第一次需右键 → 打开。

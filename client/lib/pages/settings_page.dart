@@ -14,6 +14,7 @@ import 'lan_section.dart';
 import 'line_probe_settings.dart';
 import 'network_settings.dart';
 import 'osd_clock_settings.dart';
+import 'playback_options.dart';
 import 'python_settings.dart';
 import 'sources_page.dart';
 import 'stream_cache_settings.dart';
@@ -98,7 +99,13 @@ class SettingsPage extends StatelessWidget {
             ],
           ),
         const PageSection(id: 'look', title: '外观', icon: Icons.palette_outlined, children: [UserModeSettings(), StartPageSettings(), UiModeSettings(), ThemeModeSettings()]),
-        const PageSection(id: 'play', title: '播放', icon: Icons.play_circle_outline_rounded, gap: 0, children: [LineProbeSettings(), StreamCacheSettings(), DanmakuServiceSettings(), OsdClockSettings()]),
+        const PageSection(
+          id: 'play',
+          title: '播放',
+          icon: Icons.play_circle_outline_rounded,
+          gap: 0,
+          children: [PlaybackSettings(), LineProbeSettings(), StreamCacheSettings(), DanmakuServiceSettings(), OsdClockSettings()],
+        ),
         // Always there: the GitHub mirror and the proxy for updates are this device's own and work without an engine.
         // One card per kind of route, so on a wide window they stand side by side.
         PageSection(

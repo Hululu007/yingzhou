@@ -82,9 +82,16 @@ android {
 }
 
 dependencies {
+    val media3 = "1.11.1"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3")
+    implementation("androidx.media3:media3-exoplayer-rtsp:$media3")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    implementation("androidx.media3:media3-ui:$media3")
     // Embedded engine (composite build of ../../engine).
-    implementation("tvbox.engine:api:0.4.146825098")
-    implementation("tvbox.engine:runtime-js:0.4.146825098")
+    implementation("tvbox.engine:api:0.4.34")
+    implementation("tvbox.engine:runtime-js:0.4.34")
     implementation("io.ktor:ktor-server-cio:3.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // Host API for jar spiders: TVBox's OkHttp helper exposes androidx ArrayMap in its signatures.
@@ -93,6 +100,8 @@ dependencies {
     implementation("com.google.code.gson:gson:2.13.2")
     implementation("org.jsoup:jsoup:1.24.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("junit:junit:4.13.2")
     // FileProvider: the share sheet for exports on Android 9 and earlier (already in the APK through Flutter's embedding).
     implementation("androidx.core:core:1.13.1")
     implementation("androidx.webkit:webkit:1.12.1")

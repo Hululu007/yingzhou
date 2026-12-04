@@ -239,7 +239,7 @@ tools/package-desktop.sh
 
 ### Windows 安装程序
 
-`tools/installer/windows.iss`（Inno Setup）把 Release 目录整个装进去，版本号取自 `yingzhou.exe`（即 `client/pubspec.yaml` 的 `version`）。打包脚本会自动调用；Release 目录备好后也可以单独运行 `iscc tools\installer\windows.iss`，编译输出在 `dist/installer.log`。
+`tools/installer/windows.iss`（Inno Setup）把 Release 目录整个装进去。安装器显示 `client/pubspec.yaml` 中的发行版本，例如 `0.4.34`。从构建 14 起，客户端和安装器的 Windows 固定文件版本使用 `1.0.<构建号高 16 位>.<低 16 位>`，本次为 `1.0.0.14`，方便系统识别升级。打包脚本会自动调用；Release 目录备好后也可以单独运行 `iscc tools\installer\windows.iss`，编译输出在 `dist/installer.log`。
 
 - **每用户安装**，不要管理员权限，默认装到 `%LOCALAPPDATA%\Programs\Yingzhou`；命令行加 `/ALLUSERS` 才装到 Program Files。
 - **`AppId` 不能改**：升级和卸载靠它找到已装的那一份。
@@ -259,7 +259,7 @@ tools/package-desktop.sh
 - **Flutter 部分**：`flutter build linux --release` 出 `client/build/linux/x64/release/bundle`。可执行文件 `yingzhou`，GTK 应用 ID `io.github.sa1koro.yingzhou`（`client/linux/CMakeLists.txt`），窗口标题"映舟"和窗口图标在 `client/linux/runner/my_application.cc`。CMake 安装步骤顺带把 `client/linux/icons/`（hicolor 图标，`render-icons.mjs` 生成）和 `client/linux/io.github.sa1koro.yingzhou.desktop` 放进 bundle 的 `share/`。
 - **mimalloc**：按 media_kit 的建议，可执行文件静态链接 mimalloc 代替 glibc 的 malloc（libmpv 下 glibc 的堆只涨不缩）。目标文件由 media_kit_libs_linux 构建时从 GitHub 下载 mimalloc 源码编出（校验 MD5）。
 - **tar.gz**：bundle 加上 `engine/lib`、`engine/jre`、许可证和 `install-desktop-entry.sh`（源文件 `tools/installer/linux-desktop-entry.sh`，给当前用户加菜单项，`Exec` 指向解压目录）。客户端在可执行文件旁边找 `engine/`（`local_engine_io.dart`，用的是解析过符号链接的真实路径）。
-- **deb**：整个 bundle 放在 `/opt/yingzhou`，`/usr/bin/yingzhou` 是指向它的链接，`.desktop` 和图标装到 `/usr/share`。图标缓存和菜单由 dpkg 的触发器刷新，包里没有维护脚本。`Depends` 由 `dpkg-shlibdeps` 从 bundle 里所有 ELF 文件（包括 JRE 的）算出来；`Recommends: fonts-noto-cjk`；浏览器和 `avahi-daemon` 只放在 `Suggests`（装不装由用户定）。版本号取 `client/pubspec.yaml` 的 `version`（去掉 `+` 后面的构建号）。
+- **deb**：整个 bundle 放在 `/opt/yingzhou`，`/usr/bin/yingzhou` 是指向它的链接，`.desktop` 和图标装到 `/usr/share`。图标缓存和菜单由 dpkg 的触发器刷新，包里没有维护脚本。`Depends` 由 `dpkg-shlibdeps` 从 bundle 里所有 ELF 文件（包括 JRE 的）算出来；`Recommends: fonts-noto-cjk`；浏览器和 `avahi-daemon` 只放在 `Suggests`（装不装由用户定）。从构建 14 起，Debian 包版本为 `构建号+发行版本`，例如 `14+0.4.34`。这样 `apt` 会把它识别为旧包 `0.4.146825098` 的升级，之后按递增的构建号排序。
 - 打包前检查 `ldd yingzhou` 没有 "not found"；机器上没有 `dpkg-deb` / `dpkg-shlibdeps`（非 Debian 系）时只出 tar.gz。
 
 查看一个 deb：`dpkg-deb --info dist/yingzhou-linux-x64.deb`、`dpkg-deb --contents …`。

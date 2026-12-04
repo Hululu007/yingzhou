@@ -258,15 +258,17 @@ tvbox-next/
 
 ## 4. 客户端（Flutter）
 
-> 现状：单窗口外壳（首页、直播、搜索、我的、源）+ 详情页 + 播放页，桌面用 media_kit（libmpv），触控 / 鼠标模式；点播有字幕、音轨和弹幕（Flutter 图层）。安卓电视上有遥控器焦点模式（见下面"电视与遥控器"）。下面列的迷你播放器、桌面的画中画、`PlayerKernel` 抽象、弹幕的 mpv/ASS 渲染方式都还是计划。
+> 单窗口外壳连接首页、直播、搜索、详情等页面。点播和直播共用播放会话，支持触控、鼠标和电视遥控器。迷你播放器、桌面画中画和弹幕的 mpv/ASS 渲染方式仍在规划中。
 
 - **单窗口 + 路由**：首页、分类、搜索、详情、播放、直播、历史、收藏、设置。支持迷你播放器与画中画。
 - **两种交互模式**：触控/鼠标模式；遥控器焦点模式（电视）。组件共用，布局与焦点逻辑分开。
-- **播放内核抽象** `PlayerKernel`：
-  - 桌面：libmpv（media_kit），硬解（d3d11va / videotoolbox / vaapi）。
-  - Android：ExoPlayer（官方 video_player）为默认，libmpv 兜底冷门格式。
-  - iOS：AVPlayer 为默认，libmpv 兜底 mkv / flv 等。
-- **字幕与音轨（已实现）**：引擎把站点给的 `subt` / `subs`（`core/play/Subtitles.kt`）变成自己的 `/subtitle?url=&h=` 地址，取的时候识别编码（`core/util/TextDecoding.kt`：BOM、UTF-16、UTF-8，否则 GB18030 / Big5 按常用字打分；gzip / deflate 按内容解压）并把 TTML、LRC、B 站 JSON 字幕转成 SRT（`SubtitleConverter`）；本地文件经 `POST /subtitle/convert` 走同一条路，所以客户端不需要任何编码库。桌面播放器开 libass（`PlayerConfiguration(libass: true)`），字幕由 libmpv 画进视频纹理，ASS 样式原样保留；大小、位置、时间偏移是 libmpv 的 `sub-scale`、`sub-pos`、`sub-delay`（`pages/player_tracks.dart` 的 `PlayerTracks`）。站点的字幕在选中时才 `sub-add`，之后按轨道 id 切换。选的字幕语言和音轨写进观看历史（`HistoryEntry.subtitle` / `audio`）。安卓不开 libass，由 media_kit 画纯文本。
+- **播放会话** `PlaybackSession` 将选中的后端接到同一个 `Player`。点播、直播和回看的控制、历史、字幕及遥控器订阅可以跨后端复用。
+  - Android 手机、平板和电视默认用 Media3 ExoPlayer 和原生 SurfaceView。还可选应用内的 `android.media.MediaPlayer`、随包的 mpv，或交给已安装的第三方播放器。
+  - iOS 默认用 AVPlayer 和 AVPlayerLayer，可切到 mpv。Windows、macOS 和 Linux 使用 libmpv，分别首选 D3D11VA、VideoToolbox 或 mpv 的平台自动硬解。Web 使用浏览器的视频能力。
+  - 设置页保存本设备的默认值。详情页和播放菜单的选择只作用于本次观看。简单模式直接选推荐、可用的备选或其他应用。普通模式可调内核支持的解码和输出方式，开发者模式还可设置 mpv 参数。电视播放时可按菜单键或长按确定进入“更多设置”。
+    [Android 选择播放器](screenshots/android-playback-options.jpg) · [横屏焦点](screenshots/android-playback-focus.jpg) · [mpv 高级选项](screenshots/android-playback-mpv.jpg) · [播放统计](screenshots/android-playback-stats.jpg)
+  - 推荐模式遇到原生解码、输出等兼容问题时，对同一地址尝试一次 mpv。打开媒体时沿用解析出的请求头。若 iOS 片源需要额外请求头，会优先使用引擎提供的中继。直播换内核回到直播点，点播和回看按原进度续播。
+- **字幕与音轨**。引擎把站点给的 `subt` / `subs`（`core/play/Subtitles.kt`）变成 `/subtitle?url=&h=` 地址，读取时识别编码（BOM、UTF-16、UTF-8、GB18030、Big5）并解压 gzip / deflate，还可将 TTML、LRC、B 站 JSON 转成 SRT。本地文件经 `POST /subtitle/convert` 走同一条路。桌面 mpv 通过 libass 保留 ASS 样式，支持调整大小、位置和时间偏移。原生内核通过同一套控件选择音轨和字幕，Flutter 绘制文字字幕，Media3 通过原生图层显示位图字幕。选择的语言和音轨写入观看历史。
 - **弹幕**：引擎下发统一格式；客户端两种渲染：
   1. Flutter 图层（已实现）：文字预栅格化缓存、只绘制可见部分，兼容任何内核、可交互。
   2. 桌面 mpv 模式：转成 ASS 交给 libmpv 渲染，几乎零开销（未做，Flutter 图层已经够快，见下）。
@@ -284,7 +286,7 @@ tvbox-next/
   - 画中画：播放中离开应用（上滑回桌面、最近任务）自动缩成小窗，只剩画面（控制条、锁、提示、弹幕都不画）；小窗里有一个播放 / 暂停按钮；小窗被关掉时应用随即被隐藏，于是按上一条暂停。安卓 12 起用 `setAutoEnterEnabled`，8–11 在 `onUserLeaveHint` 里 `enterPictureInPictureMode`；控制条和竖屏操作区里也有"小窗"按钮（设备支持时才显示）。宽高比跟着视频。
 - **直播页**：手机竖着时画面在上，下面是正在播放的节目、频道 / 节目单两个页签（源、分组、频道在第一个页签）；横过来自动全屏，全屏时单击叫出左侧频道列表（带分组）和右上角的小窗、退出全屏按钮。手势：单击显示控制、双击暂停、左右滑动换上一个 / 下一个频道（回看时改为拖动跳转、长按倍速）、上下拖动亮度 / 音量。画中画、常亮、切后台（直播是停下，回来时重新调台）同点播。
 - **原生一侧**：`MainActivity` 在 `configureFlutterEngine` 里多注册一个通道、转发 `onUserLeaveHint` 和 `onPictureInPictureModeChanged`；`PlaybackChannel.kt`（`yingzhou/playback`：启动时的 `info`（是不是模拟器）、本窗口亮度 `screenBrightness`、`STREAM_MUSIC` 音量（不弹系统音量条）、常亮、画中画参数、小窗按钮用本应用内的广播 `RECEIVER_NOT_EXPORTED`）。没有新增依赖。
-- **安卓上的播放**（`player_backend.dart`）：media_kit 在安卓上默认 `vo=gpu`（libmpv 的 OpenGL ES 画进 Flutter 纹理）、`hwdec=auto-safe`（解码器支持的流走 MediaCodec，不支持的退回软解，所以 libmpv 能读的流都有画面，字幕和弹幕在所有设备上画法一样），并且在模拟器上强制软解。真机保持这个默认。模拟器（`-gpu swiftshader_indirect`）的 OpenGL 不接受 libmpv 要的上下文（logcat：`eglCreateContext: EGL_BAD_ATTRIBUTE`），画面一直是黑的、只有声音；所以**只在模拟器上**（`PlaybackHost.isAndroidEmulator`，启动时问 `PlaybackChannel`）改用 `vo=mediacodec_embed` + `hwdec=mediacodec`，由 MediaCodec 直接把画面送进视频的 Surface，不经过 libmpv 的 OpenGL（模拟器的 `c2.goldfish.h264.decoder`）。这样在模拟器上播放、跳转、转屏、画中画都有画面。
+- **安卓视频输出**。Media3 和系统 MediaPlayer 把视频送入独立的 SurfaceView，Flutter 使用混合合成叠加控制条与弹幕。普通和开发者模式可以在同一内核改用 TextureView，或选择 mpv 的 GPU 输出、MediaCodec 直出。原生内核在播放器通知已呈现第一帧时记录首帧时间，播放信息读取内核实际提供的解码器、丢帧计数和输出方式。mpv 保留已有的模拟器直出适配。
   - 没在真机上验证的：真机上 `auto-safe` 实际选的是 `mediacodec`（零拷贝）还是 `mediacodec-copy`、发热和掉帧，10 bit HEVC、杜比视界这类流，弱 GPU 的盒子上 `vo=gpu` 的开销（`mediacodec_embed` 更省但没有软解兜底，换不了解码器的流就没画面），以及刘海屏、折叠屏、各家系统对画中画和亮度的处理。
 
 #### 弹幕（已实现）

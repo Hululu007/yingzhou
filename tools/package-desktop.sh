@@ -92,7 +92,6 @@ if [ "$os" = linux ]; then
     *) echo "no Flutter build for $(uname -m)" >&2; exit 1 ;;
   esac
   id=io.github.sa1koro.yingzhou
-  version="$(sed -n 's/^version: *\([0-9][0-9.]*\).*/\1/p' "$root/client/pubspec.yaml")"
 
   echo "== client"
   (cd "$root/client" && flutter build linux --release)
@@ -127,6 +126,16 @@ if [ "$os" = linux ]; then
     echo "skipped: the .deb needs dpkg-deb and dpkg-shlibdeps (apt install dpkg-dev); the tarball above is complete without it"
     exit 0
   fi
+  # dpkg compares the patch as an integer. The project's decimal-digit release
+  # numbers can get shorter, so order packages by Flutter's increasing build number.
+  release="$(awk '/^version:/ { print $2; exit }' "$root/client/pubspec.yaml")"
+  build="${release##*+}"
+  if [[ "$release" != *+* || ! "$build" =~ ^[0-9]+$ ]]; then
+    echo "the .deb needs a numeric build number in client/pubspec.yaml, got '$release'" >&2
+    exit 1
+  fi
+  version="${release%+*}"
+  deb_version="$build+${version/-/\~}"
   # /opt/yingzhou holds the bundle as it is (the client finds its engine next to the real executable),
   # /usr/bin/yingzhou links to it, the menu entry and icons go where desktops look. dpkg's triggers refresh the
   # icon cache and the menu, so the package needs no scripts of its own.
@@ -164,7 +173,7 @@ if [ "$os" = linux ]; then
 
   cat > "$pkg/DEBIAN/control" <<EOF
 Package: yingzhou
-Version: $version
+Version: $deb_version
 Architecture: $debarch
 Maintainer: Yingzhou contributors <https://github.com/Sa1koro/yingzhou>
 Installed-Size: $(du -sk --apparent-size "$pkg/opt" "$pkg/usr" | awk '{s += $1} END {print s}')

@@ -698,9 +698,21 @@ extension _LiveTv on _LivePageState {
                   children: [
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                      child: Text(
-                        ch == null ? '节目单' : '${ch.name} · 节目单${ch.hasCatchup ? ' / 回看' : ''}',
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                      child: Row(
+                        children: [
+                          Expanded(child: Text(
+                            ch == null ? '节目单' : '${ch.name} · 节目单${ch.hasCatchup ? ' / 回看' : ''}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                          )),
+                          TextButton.icon(
+                            key: const Key('tv-live-playback-options'),
+                            onPressed: ch == null ? null : _choosePlayer,
+                            icon: const Icon(Icons.video_settings_rounded),
+                            label: const Text('播放器'),
+                          ),
+                        ],
                       ),
                     ),
                     Expanded(child: _tvGuideList(context)),
