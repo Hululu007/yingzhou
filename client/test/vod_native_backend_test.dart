@@ -12,7 +12,7 @@ import 'package:tvbox_client/ui/user_mode.dart';
 import 'fake_engine.dart';
 
 void main() {
-  testWidgets('a paused VOD switches engines on the same resolved stream with its headers and position', (tester) async {
+  testWidgets('a paused VOD switches engines near the end with the same stream, headers and position', (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     const channel = MethodChannel('yingzhou/native_player');
     final calls = <MethodCall>[];
@@ -62,7 +62,7 @@ void main() {
     final original = calls.lastWhere((c) => c.method == 'open');
     expect(original.arguments['headers'], headers);
     expect(calls.lastWhere((c) => c.method == 'create').arguments['backend'], 'media3');
-    await event(original, 'state', {'playing': true, 'duration': 600000, 'position': 42000, 'width': 1920, 'height': 1080});
+    await event(original, 'state', {'playing': true, 'duration': 44000, 'position': 42000, 'width': 1920, 'height': 1080});
     await event(original, 'firstFrame');
     await tap(find.byIcon(Icons.pause_rounded).first);
     expect(calls.lastWhere((c) => c.method == 'pause').arguments['id'], original.arguments['id']);
@@ -82,7 +82,7 @@ void main() {
     expect(reopened.arguments['url'], original.arguments['url']);
     expect(reopened.arguments['headers'], headers);
     expect(reopened.arguments['play'], isFalse);
-    await event(reopened, 'state', {'playing': false, 'duration': 600000});
+    await event(reopened, 'state', {'playing': false, 'duration': 44000});
     expect(calls.lastWhere((c) => c.method == 'seek').arguments['position'], 42000);
     await tester.pumpWidget(const SizedBox());
     await pass();

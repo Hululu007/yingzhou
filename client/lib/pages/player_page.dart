@@ -175,6 +175,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// reached on the line before. [_pendingSeek] is the same until the player has been sent there.
   Duration? _resumeAt;
   Duration? _pendingSeek;
+  bool _resumeNearEnd = false;
   String? _status;
   String? _error;
   String _parsedBy = '';
@@ -330,7 +331,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.duration.listen((d) {
         final seek = _pendingSeek;
-        if (seek != null && d > Duration.zero && seek < d - const Duration(seconds: 5)) {
+        final endMargin = _resumeNearEnd ? Duration.zero : const Duration(seconds: 5);
+        if (seek != null && d > Duration.zero && seek < d - endMargin) {
           _pendingSeek = null;
           _player.seek(seek);
         }
@@ -726,6 +728,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _advances = 0;
     _lastPosition = Duration.zero;
     _resumeAt = _pendingSeek = resume;
+    _resumeNearEnd = false;
     _opening = true;
     _switching.opening();
     _compatibilityTried = false;
@@ -850,6 +853,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final seq = ++_requestSeq;
     final position = _reached();
     final restoreTracks = _tracks.prepareReopen();
+    // Switching players keeps the point already reached, including the last five seconds.
+    if (_started) _resumeNearEnd = true;
     _resumeAt = _pendingSeek = position;
     _watchdog?.cancel();
     _errorCheck?.cancel();
