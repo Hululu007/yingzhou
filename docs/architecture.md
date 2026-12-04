@@ -266,6 +266,7 @@ tvbox-next/
   - Android 手机、平板和电视默认用 Media3 ExoPlayer 和原生 SurfaceView。还可选应用内的 `android.media.MediaPlayer`、随包的 mpv，或交给已安装的第三方播放器。
   - iOS 默认用 AVPlayer 和 AVPlayerLayer，可切到 mpv。Windows、macOS 和 Linux 使用 libmpv，分别首选 D3D11VA、VideoToolbox 或 mpv 的平台自动硬解。Web 使用浏览器的视频能力。
   - 设置页保存本设备的默认值。详情页和播放菜单的选择只作用于本次观看。简单模式直接选推荐、可用的备选或其他应用。普通模式可调内核支持的解码和输出方式，开发者模式还可设置 mpv 参数。电视播放时可按菜单键或长按确定进入“更多设置”。
+    [Android 选择播放器](screenshots/android-playback-options.jpg) · [横屏焦点](screenshots/android-playback-focus.jpg) · [mpv 高级选项](screenshots/android-playback-mpv.jpg) · [播放统计](screenshots/android-playback-stats.jpg)
   - 推荐模式遇到原生解码、输出等兼容问题时，对同一地址尝试一次 mpv。打开媒体时沿用解析出的请求头。若 iOS 片源需要额外请求头，会优先使用引擎提供的中继。直播换内核回到直播点，点播和回看按原进度续播。
 - **字幕与音轨**。引擎把站点给的 `subt` / `subs`（`core/play/Subtitles.kt`）变成 `/subtitle?url=&h=` 地址，读取时识别编码（BOM、UTF-16、UTF-8、GB18030、Big5）并解压 gzip / deflate，还可将 TTML、LRC、B 站 JSON 转成 SRT。本地文件经 `POST /subtitle/convert` 走同一条路。桌面 mpv 通过 libass 保留 ASS 样式，支持调整大小、位置和时间偏移。原生内核通过同一套控件选择音轨和字幕，Flutter 绘制文字字幕，Media3 通过原生图层显示位图字幕。选择的语言和音轨写入观看历史。
 - **弹幕**：引擎下发统一格式；客户端两种渲染：
