@@ -27,6 +27,16 @@ class MainActivity : FlutterActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    override fun onStart() {
+        super.onStart()
+        nativePlayers?.setActivityVisible(true)
+    }
+
+    override fun onStop() {
+        nativePlayers?.setActivityVisible(false)
+        super.onStop()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         playback?.onUserLeaveHint()

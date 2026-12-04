@@ -7,22 +7,12 @@ import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
-import android.util.Base64
 import android.view.Surface
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
-import java.io.IOException
-import java.io.InputStream
-import java.util.concurrent.Executors
 
 /** The Android framework player uses the device vendor's media stack. Its prepare and track APIs are stateful. */
 internal class SystemPlayback(private val context: Context, private val event: PlayerEvent) : NativePlayback {
     private val player = MediaPlayer()
-    private val main = Handler(Looper.getMainLooper())
     private var prepared = false
     private var started = false
     private var wanted = false
@@ -31,6 +21,7 @@ internal class SystemPlayback(private val context: Context, private val event: P
     private var released = false
     private var percent = 0
     private var speed = 1f
+    private var appliedSpeed = 1f
     private var loudness = 1f
     private var pendingSeek = 0L
     private var audioOnly = false
@@ -40,9 +31,8 @@ internal class SystemPlayback(private val context: Context, private val event: P
     private var checkedCodec: String? = null
     private var hardware: Boolean? = null
     private val sidecars = mutableMapOf<Int, Sidecar>()
-    private val subtitleFiles = mutableListOf<File>()
-    private var source = Uri.EMPTY
-    private var headers: Map<String, String> = emptyMap()
+    private val subtitleHttp = PlaybackHttp()
+    private val subtitleFiles = SubtitleFiles(context, subtitleHttp)
 
     init {
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
@@ -75,21 +65,25 @@ internal class SystemPlayback(private val context: Context, private val event: P
     }
 
     override fun open(uri: Uri, headers: Map<String, String>, position: Long, play: Boolean, subtitle: Sidecar?) {
-        source = uri
-        this.headers = headers
+        subtitleHttp.setSource(uri.toString(), headers)
         wanted = play
         pendingSeek = position
         player.setOnPreparedListener {
-            if (!released) {
+            if (released) return@setOnPreparedListener
+            try {
                 prepared = true; buffering = false
                 if (pendingSeek > 0) seek(pendingSeek)
                 if (wanted) play(true)
                 tracksChanged()
                 event("state", state())
-                if (subtitle != null) addSubtitle(subtitle) { }
+            } catch (failure: RuntimeException) {
+                prepared = false; started = false; wanted = false; buffering = false
+                event("error", mapOf("category" to "playback", "message" to (failure.localizedMessage ?: "系统播放器启动失败")))
+                return@setOnPreparedListener
             }
+            if (subtitle != null) runCatching { addSubtitle(subtitle) { } }
         }
-        player.setDataSource(context, uri, headers)
+        player.setDataSource(context, uri, PlaybackHttp.frameworkHeaders(headers))
         player.prepareAsync()
     }
 
@@ -99,7 +93,10 @@ internal class SystemPlayback(private val context: Context, private val event: P
         if (!prepared) return
         if (value) {
             completed = false
-            if (speed != 1f) player.playbackParams = player.playbackParams.setSpeed(speed)
+            if (speed != appliedSpeed) {
+                // A vendor player can reject a speed chosen before prepare. Keep playing at the accepted rate.
+                try { applySpeed(speed) } catch (_: IllegalArgumentException) { speed = appliedSpeed }
+            }
             player.start()
         } else if (started || player.isPlaying) player.pause()
         started = value
@@ -113,8 +110,12 @@ internal class SystemPlayback(private val context: Context, private val event: P
         completed = false
     }
     override fun rate(value: Float) {
-        if (prepared && started) player.playbackParams = player.playbackParams.setSpeed(value)
+        if (prepared && started) applySpeed(value)
         speed = value
+    }
+    private fun applySpeed(value: Float) {
+        player.playbackParams = player.playbackParams.setSpeed(value)
+        appliedSpeed = value
     }
     override fun volume(value: Float) { loudness = value; player.setVolume(value, value) }
 
@@ -165,6 +166,7 @@ internal class SystemPlayback(private val context: Context, private val event: P
 
     override fun select(kind: String, track: String) {
         if (!prepared) return
+        if (kind == "subtitle") subtitleFiles.cancelPending()
         if (track == "no") {
             val selected = if (kind == "audio") selected(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO)
             else selected(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) ?: selected(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
@@ -180,75 +182,19 @@ internal class SystemPlayback(private val context: Context, private val event: P
         val mime = subtitle.mime
         val ext = subtitle.url.lastPathSegment.orEmpty().substringAfterLast('.').lowercase()
         require(mime == MediaPlayer.MEDIA_MIMETYPE_TEXT_SUBRIP || (mime == null && ext !in setOf("ass", "ssa", "vtt", "ttml", "xml"))) { "系统播放器外挂字幕支持 SRT" }
-        val from = source
-        val requestHeaders = headers
-        subtitleIo.execute {
-            val result = runCatching {
-                val file = File.createTempFile("sidecar-", ".srt", context.cacheDir)
-                try {
-                    val uri = subtitle.url
-                    when (uri.scheme) {
-                        "http", "https" -> {
-                            val builder = Request.Builder().url(uri.toString())
-                            if (uri.scheme == from.scheme && uri.authority == from.authority) requestHeaders.forEach { (k, v) -> builder.header(k, v) }
-                            http.newCall(builder.build()).execute().use { response ->
-                                if (!response.isSuccessful) throw IOException("字幕 HTTP ${response.code}")
-                                copySubtitle(requireNotNull(response.body).byteStream(), file)
-                            }
-                        }
-                        "data" -> {
-                            val raw = uri.encodedSchemeSpecificPart
-                            val data = raw.substringAfter(',', "")
-                            val bytes = if (raw.substringBefore(',').endsWith(";base64")) Base64.decode(data, Base64.DEFAULT) else Uri.decode(data).toByteArray()
-                            copySubtitle(bytes.inputStream(), file)
-                        }
-                        else -> copySubtitle(requireNotNull(context.contentResolver.openInputStream(uri)) { "无法打开字幕" }, file)
-                    }
-                    file
-                } catch (ex: Exception) { file.delete(); throw ex }
-            }
-            main.post {
-                val file = result.getOrNull()
-                if (file == null || released) {
-                    file?.delete()
-                    done(result.exceptionOrNull() as? Exception ?: IllegalStateException("播放会话已结束"))
-                } else {
-                    try {
-                        val index = player.trackInfo.size
-                        player.addTimedTextSource(file.absolutePath, MediaPlayer.MEDIA_MIMETYPE_TEXT_SUBRIP)
-                        subtitleFiles.add(file)
-                        sidecars[index] = subtitle
-                        player.selectTrack(index)
-                        tracksChanged()
-                        done(null)
-                    } catch (e: Exception) { file.delete(); done(e) }
-                }
-            }
-        }
+        subtitleFiles.load(subtitle.url.toString(), attach = { file ->
+            val index = player.trackInfo.size
+            player.addTimedTextSource(file.absolutePath, MediaPlayer.MEDIA_MIMETYPE_TEXT_SUBRIP)
+            sidecars[index] = subtitle
+            player.selectTrack(index)
+            tracksChanged()
+        }, done = done)
     }
 
     override fun release() {
         released = true
         prepared = false
         player.release()
-        subtitleFiles.forEach { it.delete() }
-    }
-
-    private companion object {
-        val subtitleIo = Executors.newFixedThreadPool(2)
-        val http = OkHttpClient()
-        fun copySubtitle(input: InputStream, target: File) {
-            input.use { source -> target.outputStream().use { out ->
-                val buffer = ByteArray(8192)
-                var total = 0L
-                while (true) {
-                    val read = source.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    if (total > 16 * 1024 * 1024) throw IOException("字幕文件超过 16 MiB")
-                    out.write(buffer, 0, read)
-                }
-            } }
-        }
+        subtitleFiles.release()
     }
 }

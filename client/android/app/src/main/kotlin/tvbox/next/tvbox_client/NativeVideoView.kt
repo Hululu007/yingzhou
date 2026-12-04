@@ -86,6 +86,7 @@ internal class NativeVideoView(context: Context, private val changed: (NativeVid
         val layer = bitmapLayer ?: SubtitleView(root.context).also {
             bitmapLayer = it
             root.addView(it, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            resize()
         }
         layer.setCues(cues)
     }
@@ -97,20 +98,24 @@ internal class NativeVideoView(context: Context, private val changed: (NativeVid
 
     private fun resize() {
         val video = child ?: return
-        val params = video.layoutParams ?: return
         val aspect = forcedRatio ?: ratio
         if (root.width <= 0 || root.height <= 0 || aspect <= 0f) return
         val w = minOf(root.width, (root.height * aspect).roundToInt()).coerceAtLeast(1)
         val h = minOf(root.height, (root.width / aspect).roundToInt()).coerceAtLeast(1)
-        if (params.width != w || params.height != h) {
-            params.width = w
-            params.height = h
-            video.layoutParams = params
+        // PGS/DVB bitmap cue coordinates are relative to the video, including when the TV letterboxes it.
+        for (layer in listOfNotNull(video, bitmapLayer)) {
+            val params = layer.layoutParams ?: continue
+            if (params.width != w || params.height != h) {
+                params.width = w
+                params.height = h
+                layer.layoutParams = params
+            }
         }
     }
 
     fun detach() {
         update(null)
+        root.keepScreenOn = false
         child = null
         bitmapLayer = null
         root.removeAllViews()

@@ -47,6 +47,10 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
     private val sessions = mutableMapOf<Int, Session>()
     private val views = mutableMapOf<Int, NativeVideoView>()
     private val handler = Handler(Looper.getMainLooper())
+    // Phone/tablet pages already handle going into the background, including PiP and live resume.
+    private val television = DeviceChannel.info(activity).let { it["tv"] == true || (it["leanback"] == true && it["touchscreen"] == false) }
+    private var activityVisible = false
+    private val mayPlay get() = !television || activityVisible
 
     init {
         channel.setMethodCallHandler(::onCall)
@@ -58,7 +62,12 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
                 }
                 views.put(id, view)?.detach()
                 view.onDispose = { if (views[id] === view) views.remove(id) }
-                sessions[id]?.let { it.attach(null); view.configure(it.output); view.overrideAspect(it.aspect) }
+                sessions[id]?.let {
+                    it.attach(null)
+                    view.configure(it.output)
+                    view.overrideAspect(it.aspect)
+                    view.view.keepScreenOn = it.keepScreenOn
+                }
                 return view
             }
         })
@@ -71,6 +80,8 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
         var speed = 1f
         var loudness = 1f
         var aspect: Float? = null
+        var keepScreenOn = false
+            private set
         private var epoch = 0L
         private var lastState = emptyMap<String, Any?>()
         private val clock = object : Runnable {
@@ -107,7 +118,7 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
                 val subtitle = call.argument<String>("subtitleUrl")?.let {
                     Sidecar(Uri.parse(it), call.argument("subtitleTitle"), call.argument("subtitleLanguage"), call.argument("subtitleMime"))
                 }
-                next.open(call.url(), call.argument("headers") ?: emptyMap(), call.number("position").toLong(), call.argument<Boolean>("play") != false, subtitle)
+                next.open(call.url(), call.argument("headers") ?: emptyMap(), call.number("position").toLong(), mayPlay && call.argument<Boolean>("play") != false, subtitle)
                 handler.post(clock)
             } catch (e: Exception) {
                 stop()
@@ -115,7 +126,12 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
             }
         }
         fun emit(type: String, payload: Map<String, Any?>) {
+            if (type == "state" || type == "error") setScreenOn(type == "state" && payload["playing"] == true)
             channel.invokeMethod("event", payload + mapOf("id" to id, "generation" to generation, "type" to type))
+        }
+        private fun setScreenOn(on: Boolean) {
+            keepScreenOn = on
+            views[id]?.view?.keepScreenOn = on
         }
         fun attach(surface: Surface?) {
             currentSurface = surface
@@ -126,6 +142,7 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
         fun stop() {
             epoch++
             handler.removeCallbacks(clock)
+            setScreenOn(false)
             val old = player
             player = null
             old?.release()
@@ -158,7 +175,7 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
                 when (call.method) {
                     "open" -> session.open(call)
                     "stop" -> session.stop()
-                    "play", "pause" -> session.player?.play(call.method == "play")
+                    "play", "pause" -> session.player?.play(call.method == "play" && mayPlay)
                     "seek" -> session.player?.seek(call.number("position").toLong().coerceAtLeast(0L))
                     "setAspect" -> {
                         val spec = call.argument<String>("aspect") ?: "-1"
@@ -191,7 +208,12 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
             }
             result.success(null)
         } catch (e: Exception) {
-            result.error(if (call.method == "openExternal") "external" else "playback", e.localizedMessage ?: "播放命令执行失败", null)
+            val code = when {
+                call.method == "openExternal" -> "external"
+                call.method == "open" && e is UnsupportedOperationException -> "unsupported_source"
+                else -> "playback"
+            }
+            result.error(code, e.localizedMessage ?: "播放命令执行失败", null)
         }
     }
 
@@ -215,6 +237,13 @@ internal class NativePlayerChannel(private val activity: Activity, engine: Flutt
         call.argument<String>("title")?.let { intent.putExtra("title", it) }
         intent.putExtra("position", call.number("position").toLong().coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
         activity.startActivity(intent)
+    }
+
+    fun setActivityVisible(visible: Boolean) {
+        activityVisible = visible
+        if (!mayPlay) sessions.values.forEach { session ->
+            try { session.player?.play(false) } catch (_: IllegalStateException) { session.stop() }
+        }
     }
 
     fun dispose() {
