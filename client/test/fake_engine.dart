@@ -55,6 +55,7 @@ MockClient fakeEngine({
   List<Map<String, Object>>? lines,
   Set<String> deadLines = const {},
   List<String>? resolved,
+  Map<String, String> playHeaders = const {},
   Map<String, Map<String, dynamic>>? savedHistory,
   Map<String, Object>? streamCache,
   List<List<int>> coverage = const [],
@@ -322,7 +323,7 @@ MockClient fakeEngine({
         return json({
           'kind': 'direct',
           'url': body['episodeId'],
-          'headers': <String, String>{},
+          'headers': playHeaders,
           'parsedBy': '',
           'cache': streamCache == null ? '' : 'k1',
           'subtitles': subtitles[body['episodeId']] ?? subtitles['*'] ?? const <Object>[],

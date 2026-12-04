@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
 import '../engine/line_probe.dart';
+import '../player_backend.dart';
 import '../ui/line_probe_view.dart';
 import '../ui/yz_tokens.dart';
 import 'player_dev.dart';
@@ -166,9 +167,10 @@ class _PlayInfoPanelState extends State<PlayInfoPanel> {
 
     final rows = <(String, String, Color?)>[
       ('画面', picture.isEmpty ? '还没有画面' : picture, null),
+      if (PlaybackSession.forPlayer(widget.player) case final session?) ('播放器', session.kernel.label, null),
       // With enough buffered the player stops fetching for a while: no speed is not a slow line then.
       if (bytes != null) ('网速', bytes > 0 ? PlayInfoPanel.speed(bytes) : (ahead >= 10 ? '缓冲够了，暂时没在下载' : '没有在下载'), null),
-      if (hwdec != null) ('解码', hwdec == 'no' ? '软件解码（处理器）' : '硬件解码（显卡）', null),
+      if (hwdec != null) ('解码', decoderDescription(hwdec), null),
       // A frame or two are lost when a video starts; it is worth a line once it adds up to what the eye notices.
       if (dropped >= PlayInfoPanel.droppedWorthSaying) ('掉帧', '丢了 $dropped 帧，画面可能不流畅', tokens.warning),
       ('来自', widget.source, null),

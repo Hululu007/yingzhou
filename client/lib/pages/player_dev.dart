@@ -6,6 +6,8 @@ import 'package:media_kit/media_kit.dart';
 
 import '../diagnostics/diagnostics.dart';
 import '../engine/vod_models.dart';
+import '../mobile/native_video_player.dart';
+import '../player_backend.dart';
 
 /// A player whose libmpv properties can be read by name. The real one is media_kit's `NativePlayer`; a test's fake
 /// player implements this to answer them.
@@ -13,13 +15,21 @@ abstract class MpvPropertyReader {
   Future<String?> getMpvProperty(String name);
 }
 
+String decoderDescription(String mode) => switch (mode) {
+  'no' => '软解',
+  'hardware' => '硬解',
+  _ when mode.endsWith('-copy') => '$mode 硬解（回拷）',
+  _ => '$mode 硬解',
+};
+
 /// A libmpv property of [player], or null where the player has none (the web, a fake without them) or does not
 /// know this one.
 Future<String?> readMpvProperty(Player player, String name) async {
-  final platform = player.platform;
+  final platform = activePlaybackPlatform(player);
   try {
+    if (platform is NativeVideoPlayer) return platform.statistic(name);
     if (platform is NativePlayer) {
-      final value = await platform.getProperty(name);
+      final value = await readNativeMpvProperty(platform, name);
       return value.isEmpty ? null : value;
     }
     if (platform is MpvPropertyReader) return await (platform as MpvPropertyReader).getMpvProperty(name);
@@ -48,6 +58,10 @@ class PlayerStatsOverlay extends StatefulWidget {
 
   static const _properties = [
     'video-format',
+    'video-decoder',
+    'video-params/colormatrix',
+    'video-params/primaries',
+    'video-params/gamma',
     'video-params/w',
     'video-params/h',
     'container-fps',
@@ -127,6 +141,7 @@ class _PlayerStatsOverlayState extends State<PlayerStatsOverlay> {
     final sampleRate = double.tryParse(v['audio-params/samplerate'] ?? '');
     final ahead = _buffer.isEmpty ? 0.0 : _buffer.last;
     final rows = <(String, String, Color?)>[
+      if (PlaybackSession.forPlayer(widget.player) case final session?) ('内核', session.kernel.label, null),
       (
         '视频',
         [
@@ -136,7 +151,8 @@ class _PlayerStatsOverlayState extends State<PlayerStatsOverlay> {
         ].join(' · '),
         null,
       ),
-      if (hwdec != null) ('解码', hwdec == 'no' ? '软解' : '$hwdec 硬解', hwdec == 'no' ? null : const Color(0xFF84CFAE)),
+      if (hwdec != null || v['video-decoder'] != null) ('解码', [if (hwdec != null) decoderDescription(hwdec), if (v['video-decoder'] != null) v['video-decoder']!].join(' · '), hwdec == null || hwdec == 'no' ? null : const Color(0xFF84CFAE)),
+      if (v['video-params/colormatrix'] != null) ('色彩', [v['video-params/colormatrix'], v['video-params/primaries'], v['video-params/gamma']].whereType<String>().join(' · '), null),
       if (v['current-vo'] != null)
         (
           '输出',
@@ -147,7 +163,7 @@ class _PlayerStatsOverlayState extends State<PlayerStatsOverlay> {
           ].join(' · '),
           null,
         ),
-      if (v['frame-drop-count'] != null) ('掉帧', '${v['frame-drop-count']} · 解码丢 ${v['decoder-frame-drop-count'] ?? '0'}', v['frame-drop-count'] == '0' ? null : const Color(0xFFF0C670)),
+      if (v['frame-drop-count'] != null) ('掉帧', [v['frame-drop-count']!, if (v['decoder-frame-drop-count'] != null) '解码丢 ${v['decoder-frame-drop-count']}'].join(' · '), v['frame-drop-count'] == '0' ? null : const Color(0xFFF0C670)),
       if (v['audio-codec-name'] != null)
         (
           '音频',

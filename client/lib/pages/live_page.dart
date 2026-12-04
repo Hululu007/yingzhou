@@ -9,6 +9,8 @@ import '../app_state.dart';
 import '../desktop/desktop_window.dart';
 import '../engine/engine_client.dart';
 import '../engine/live_models.dart';
+import '../external_playback.dart';
+import '../playback_preferences.dart';
 import '../player_backend.dart';
 import '../remote/remote_host.dart';
 import '../settings.dart';
@@ -18,6 +20,7 @@ import '../ui/theme.dart';
 import '../ui/tv/tv_focus.dart';
 import '../ui/tv/tv_widgets.dart';
 import 'browse_page.dart' show errorText;
+import 'playback_options.dart';
 import 'player_mobile.dart';
 import 'touch_gestures.dart';
 
@@ -70,6 +73,7 @@ class _LivePageState extends State<LivePage> {
 
   String _configKey = '';
   String _loadedKey = '';
+  int _listRequest = 0;
   List<LiveSourceInfo> _sources = const [];
   int _source = 0;
   LiveList? _list;
@@ -82,6 +86,20 @@ class _LivePageState extends State<LivePage> {
   String? _status;
   bool _opening = false;
   Timer? _watchdog;
+  int _attempt = 0;
+  bool _acceptEvents = false;
+  bool _hasPicture = false;
+  Duration? _lastClock;
+  bool _clockMoved = false;
+  bool _compatibilityTried = false;
+  bool _external = false;
+  bool _externalNext = false;
+  bool _suspended = false;
+  bool _requestedPlay = true;
+  Duration _startAt = Duration.zero;
+  LiveUrl? _address;
+  PlaybackPreferences? _override;
+  PlaybackPreferences get _options => _override ?? PlaybackPreferences.load(_settings);
 
   final _epg = <String, EpgDay>{};
   final _epgLoading = <String>{};
@@ -125,6 +143,7 @@ class _LivePageState extends State<LivePage> {
     if (existing != null) return existing;
     final backend = _state.playerBackend();
     final player = backend.player;
+    final session = PlaybackSession.forPlayer(player);
     _playerOrNull = player;
     _backend = backend;
     final v = double.tryParse(_settings.getString(_volumeKey) ?? '');
@@ -133,20 +152,20 @@ class _LivePageState extends State<LivePage> {
       player.stream.error.listen((e) {
         // Errors while a line is playing (a lost segment) are mpv's business; one that keeps the picture from
         // starting means the line is dead.
-        if (!_opening && mounted && (_watchdog != null || !(_playerOrNull?.state.playing ?? false))) {
-          _catchup != null ? _catchupFailed('无法播放') : _nextLine('线路 ${_line + 1} 无法播放');
-        }
+        if (!_acceptEvents || !mounted || !widget.visible) return;
+        if (_tryCompatibility()) return;
+        if (session?.reportsFirstFrame == true || !_hasPicture || !player.state.playing) _failed(_hasPicture ? '播放中断' : '无法播放');
       }),
     );
     _subs.add(
       player.stream.position.listen((p) {
-        if (p > Duration.zero && _watchdog != null) {
-          _watchdog?.cancel();
-          _watchdog = null;
-          if (mounted && _status != null) setState(() => _status = null);
-        }
+        if (!_acceptEvents) return;
+        if (_lastClock case final last? when p > last) _clockMoved = true;
+        _lastClock = p;
+        if (p > Duration.zero && (session?.reportsFirstFrame != true || session!.audioOnly)) _pictureReady();
       }),
     );
+    if (session != null) _subs.add(session.firstFrame.listen((_) => _pictureReady()));
     _subs.add(player.stream.volume.listen((v) => _settings.setString(_volumeKey, v.toStringAsFixed(0))));
     _remoteWatch(player);
     _mobile?.attach(player);
@@ -179,11 +198,8 @@ class _LivePageState extends State<LivePage> {
         _mobile = MobilePlayback(
           onChanged: _mobileChanged,
           // In the background without picture-in-picture the channel stops; back in the app it tunes in again.
-          onBackground: () => _playerOrNull?.stop(),
-          onForeground: () {
-            final p = _playing;
-            if (p != null && _list != null && _catchup == null) _play(p.$1, p.$2, line: _line);
-          },
+          onBackground: _suspendPlayback,
+          onForeground: _resumePlayback,
         )..start();
         _mobile!.setActive(widget.visible);
         // The small controls over the picture come with a tap.
@@ -218,13 +234,11 @@ class _LivePageState extends State<LivePage> {
     }
     if (widget.visible) {
       _loadIfNeeded();
-      // Live streams go stale while paused: tune in again.
-      final p = _playing;
-      if (p != null && _list != null) _play(p.$1, p.$2, line: _line);
+      _resumePlayback(fromTab: true);
       _focus.requestFocus();
     } else {
-      _watchdog?.cancel();
-      _playerOrNull?.stop();
+      _suspendPlayback();
+      _override = null;
       if (_immersive) {
         // Called while the shell builds: tell it after the frame.
         _immersive = false;
@@ -254,6 +268,13 @@ class _LivePageState extends State<LivePage> {
   // ---------------------------------------------------------------- loading
 
   Future<void> _loadSources() async {
+    final key = _configKey;
+    _listRequest++;
+    _cancelAttempt();
+    _address = null;
+    _override = null;
+    _external = false;
+    _externalNext = false;
     setState(() {
       _loading = true;
       _error = null;
@@ -266,30 +287,32 @@ class _LivePageState extends State<LivePage> {
     });
     try {
       final sources = await _client.liveSources();
-      if (!mounted) return;
+      if (!mounted || key != _configKey) return;
       final last = _settings.getString(_lastKey)?.split('\t');
       final wanted = int.tryParse(last?.first ?? '') ?? 0;
       setState(() {
         _sources = sources;
-        _source = wanted < sources.length && sources[wanted].supported ? wanted : sources.indexWhere((s) => s.supported).clamp(0, sources.length);
+        _source = wanted >= 0 && wanted < sources.length && sources[wanted].supported ? wanted : sources.indexWhere((s) => s.supported).clamp(0, sources.length);
       });
       if (sources.isNotEmpty) await _loadList(refresh: false);
     } catch (e) {
-      if (mounted) setState(() => _error = errorText(e));
+      if (mounted && key == _configKey) setState(() => _error = errorText(e));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && key == _configKey) setState(() => _loading = false);
     }
   }
 
   Future<void> _loadList({required bool refresh}) async {
     if (_source >= _sources.length) return;
+    final request = ++_listRequest;
+    bool current() => mounted && request == _listRequest;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final list = await _client.liveList(_source, refresh: refresh);
-      if (!mounted) return;
+      if (!current()) return;
       // Back to the channel watched last time, else the first one.
       final last = _settings.getString(_lastKey)?.split('\t');
       var target = (0, 0);
@@ -301,6 +324,10 @@ class _LivePageState extends State<LivePage> {
         }
       }
       setState(() {
+        _override = null;
+        _address = null;
+        _external = false;
+        _externalNext = false;
         _list = list;
         _group = target.$1;
       });
@@ -312,9 +339,9 @@ class _LivePageState extends State<LivePage> {
         }
       }
     } catch (e) {
-      if (mounted) setState(() => _error = errorText(e));
+      if (current()) setState(() => _error = errorText(e));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (current()) setState(() => _loading = false);
     }
   }
 
@@ -335,12 +362,171 @@ class _LivePageState extends State<LivePage> {
 
   // ---------------------------------------------------------------- playback
 
+  void _cancelAttempt() {
+    _attempt++;
+    _acceptEvents = false;
+    _opening = false;
+    _watchdog?.cancel();
+    _watchdog = null;
+  }
+
+  bool _current(int attempt) => mounted && widget.visible && !_suspended && attempt == _attempt;
+
+  void _pictureReady() {
+    if (!_acceptEvents || _hasPicture || !mounted || !widget.visible) return;
+    _hasPicture = true;
+    _watchdog?.cancel();
+    _watchdog = null;
+    setState(() => _status = null);
+  }
+
+  Duration get _position => _catchup == null ? Duration.zero : (_hasPicture && !_external && !_suspended ? _player.state.position : _startAt);
+  bool get _playWhenReady => _hasPicture && !_external && !_suspended ? _player.state.playing : _requestedPlay;
+
+  void _suspendPlayback() {
+    if (_suspended || _external) return;
+    _startAt = _position;
+    _requestedPlay = _playWhenReady;
+    _suspended = true;
+    _cancelAttempt();
+    _playerOrNull?.stop();
+  }
+
+  void _resumePlayback({bool fromTab = false}) {
+    _suspended = false;
+    if (_external && (!fromTab || _options.externalByDefault)) return;
+    final playing = _playing;
+    if (playing == null || _list == null) return;
+    final address = _address;
+    if (address != null) {
+      unawaited(_openUrl(address, position: _startAt, play: _requestedPlay, compatibility: !fromTab && _compatibilityTried));
+    } else if (_catchup case final program?) {
+      unawaited(_playCatchup(program));
+    } else {
+      unawaited(_play(playing.$1, playing.$2, line: _line));
+    }
+  }
+
+  Future<void> _choosePlayer() async {
+    final channel = _channel;
+    final program = _catchup;
+    if (channel == null) return;
+    _tvUi.idleTimer?.cancel();
+    final choice = await showPlaybackOptions(context, initial: _options);
+    if (!mounted || !widget.visible) return;
+    if (_tvUi.guideOpen) _tvKeepOpen();
+    if (choice == null || _channel != channel || _catchup != program) return;
+    if (!choice.external) _override = choice.options.copyWith(externalByDefault: false);
+    final url = _address;
+    if (url == null) {
+      // A catch-up address can still be resolving while the dialog is open.
+      _externalNext = choice.external;
+      return;
+    }
+    await _openUrl(url, position: _position, play: _playWhenReady, external: choice.external);
+  }
+
+  void _failed(String why) {
+    _acceptEvents = false;
+    _opening = false;
+    if (_catchup != null) {
+      _catchupFailed(why);
+    } else {
+      _nextLine('线路 ${_line + 1} $why');
+    }
+  }
+
+  bool _tryCompatibility({bool missingFrame = false}) {
+    final session = PlaybackSession.forPlayer(_player);
+    final url = _address;
+    if (url == null || _compatibilityTried || _options.kernel != PlaybackKernel.auto || session == null || session.kernel == PlaybackKernel.mpv) {
+      return false;
+    }
+    if (!missingFrame && !session.compatibilityFailure) return false;
+    _showOsd('这个格式改用兼容播放器');
+    unawaited(_openUrl(url, position: _position, play: _playWhenReady, compatibility: true));
+    return true;
+  }
+
+  Future<void> _openUrl(LiveUrl url, {Duration position = Duration.zero, bool play = true, bool? external, bool compatibility = false}) async {
+    final restoreOnLaunchFailure = external == true && !_external && _acceptEvents;
+    final previousCompatibility = _compatibilityTried;
+    _cancelAttempt();
+    final attempt = _attempt;
+    if (!_current(attempt)) return;
+    final options = _options;
+    _external = options.supportsExternal && (external ?? (_externalNext || options.externalByDefault));
+    _externalNext = false;
+    _compatibilityTried = compatibility;
+    _address = url;
+    _startAt = position;
+    _requestedPlay = play;
+    _hasPicture = false;
+    _lastClock = null;
+    _clockMoved = false;
+    setState(() {
+      _opening = true;
+      _status = _catchup != null ? '正在打开回看…' : '正在打开线路 ${_line + 1}…';
+    });
+    if (_external) {
+      try {
+        await _playerOrNull?.stop();
+        if (!_current(attempt)) return;
+        final title = [_channel!.name, if (_catchup != null) _catchup!.title].join(' · ');
+        await openExternalPlayback(url.url, headers: url.headers, title: title, position: position);
+        if (_current(attempt)) setState(() => _status = '已交给第三方播放器');
+      } catch (e) {
+        if (!_current(attempt)) return;
+        final message = '第三方播放器打开失败：${errorText(e)}';
+        if (restoreOnLaunchFailure) {
+          _showOsd(message);
+          await _openUrl(url, position: position, play: play, external: false, compatibility: previousCompatibility);
+        } else {
+          setState(() => _status = message);
+        }
+      } finally {
+        if (_current(attempt)) setState(() => _opening = false);
+      }
+      return;
+    }
+    try {
+      final player = _player;
+      final session = PlaybackSession.forPlayer(player);
+      if (session != null) {
+        await session.select(compatibility ? options.copyWith(kernel: PlaybackKernel.mpv, decoder: PlaybackDecoder.auto, renderer: PlaybackRenderer.auto) : options);
+        if (!_current(attempt)) return;
+      }
+      _acceptEvents = true;
+      await player.open(Media(url.url, httpHeaders: url.headers, start: position > Duration.zero ? position : null), play: play);
+    } catch (_) {
+      if (_current(attempt) && !_tryCompatibility()) _failed('无法播放');
+      return;
+    }
+    if (!_current(attempt) || !_acceptEvents) return;
+    setState(() {
+      _opening = false;
+      if (!play) _status = null;
+    });
+    if (play && !_hasPicture) {
+      _watchdog = Timer(const Duration(seconds: 15), () {
+        if (!_current(attempt) || _hasPicture) return;
+        final session = PlaybackSession.forPlayer(_player);
+        if (session != null && session.reportsFirstFrame && !session.audioOnly && _clockMoved && (_player.state.width ?? 0) > 0 && _tryCompatibility(missingFrame: true)) return;
+        _failed('没有画面');
+      });
+    }
+  }
+
   Future<void> _play(int group, int channel, {int line = 0}) async {
     final list = _list;
     if (list == null) return;
     final ch = list.groups[group].channels[channel];
     if (ch.urls.isEmpty) return;
     final changed = _playing != (group, channel);
+    if (changed || _catchup != null) {
+      _override = null;
+      _externalNext = false;
+    }
     setState(() {
       _playing = (group, channel);
       // Live again: whatever was being played back stops, and a new channel's guide starts at today.
@@ -348,27 +534,13 @@ class _LivePageState extends State<LivePage> {
       _catchupUrls = const [];
       if (changed) _guideDay = 0;
       _line = line.clamp(0, ch.urls.length - 1);
-      _status = ch.urls.length > 1 ? '正在打开 线路 ${_line + 1}/${ch.urls.length}…' : '正在打开…';
     });
     _settings.setString(_lastKey, '$_source\t${list.groups[group].name}\t${ch.name}');
     _window.title = '${ch.name} - 映舟';
     _loadEpg(ch.name);
     if (changed && _immersive) _showOverlay();
     _tvOnPlay();
-    final url = ch.urls[_line];
-    _opening = true;
-    _watchdog?.cancel();
-    try {
-      await _player.open(Media(url.url, httpHeaders: url.headers));
-    } catch (_) {
-      // Reported through the error stream.
-    } finally {
-      _opening = false;
-    }
-    // A programme was picked for catch-up while this was opening: that is what plays now.
-    if (_catchup != null) return;
-    // Nothing on screen after a while: this line is dead.
-    _watchdog = Timer(const Duration(seconds: 15), () => _nextLine('线路 ${_line + 1} 没有画面'));
+    await _openUrl(ch.urls[_line]);
   }
 
   /// Plays a programme that has ended (or the part of the current one so far) from the channel's catch-up address.
@@ -377,8 +549,17 @@ class _LivePageState extends State<LivePage> {
     final p = _playing;
     final list = _list;
     if (ch == null || p == null || list == null || !ch.hasCatchup) return;
-    _watchdog?.cancel();
-    _watchdog = null;
+    _cancelAttempt();
+    final attempt = _attempt;
+    if (_catchup != program) {
+      _override = null;
+      _externalNext = false;
+    }
+    _address = null;
+    _external = false;
+    _hasPicture = false;
+    _startAt = Duration.zero;
+    _requestedPlay = true;
     setState(() {
       _catchup = program;
       _catchupUrls = const [];
@@ -389,29 +570,13 @@ class _LivePageState extends State<LivePage> {
     try {
       found = await _client.liveCatchup(_source, ch.name, group: list.groups[p.$1].name, line: _line, start: program.start, end: program.end);
     } catch (e) {
-      if (mounted && _catchup == program) setState(() => _status = '取不到回看地址：${errorText(e)}');
+      if (_current(attempt)) setState(() => _status = '取不到回看地址：${errorText(e)}');
       return;
     }
-    if (!mounted || _catchup != program) return;
+    if (!_current(attempt)) return;
     _catchupUrls = found.all;
     _catchupTry = 0;
-    await _openCatchup(program);
-  }
-
-  Future<void> _openCatchup(EpgProgram program) async {
-    final url = _catchupUrls[_catchupTry];
-    setState(() => _status = '正在打开回看…');
-    _opening = true;
-    _watchdog?.cancel();
-    try {
-      await _player.open(Media(url.url, httpHeaders: url.headers));
-    } catch (_) {
-      // Reported through the error stream.
-    } finally {
-      _opening = false;
-    }
-    if (!mounted || _catchup != program) return;
-    _watchdog = Timer(const Duration(seconds: 15), () => _catchupFailed('没有画面'));
+    await _openUrl(_catchupUrls[_catchupTry]);
   }
 
   /// The catch-up address does not play: the next one the engine offered, else say so (the page stays in 回看).
@@ -422,7 +587,7 @@ class _LivePageState extends State<LivePage> {
     _watchdog = null;
     if (_catchupTry + 1 < _catchupUrls.length) {
       _catchupTry++;
-      _openCatchup(program);
+      _openUrl(_catchupUrls[_catchupTry], position: _position, play: _playWhenReady);
     } else {
       setState(() => _status = '回看$why，这个节目可能已经不能回看了');
     }
@@ -864,6 +1029,13 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
+  Widget _playerChoiceButton({bool onVideo = false}) => IconButton(
+    key: const Key('live-playback-options'),
+    tooltip: '选择播放器',
+    onPressed: _channel == null ? null : _choosePlayer,
+    icon: Icon(Icons.video_settings_rounded, color: onVideo ? Colors.white : null),
+  );
+
   Widget _buildNowBar(BuildContext context) {
     final ch = _channel;
     final scheme = Theme.of(context).colorScheme;
@@ -905,6 +1077,7 @@ class _LivePageState extends State<LivePage> {
               ),
             ),
           if (back == null && ch.urls.length > 1) IconButton(tooltip: '换线路 (→)', onPressed: () => _switchLine(1), icon: const Icon(Icons.swap_horiz_rounded)),
+          if (_mobile == null) _playerChoiceButton(),
           _VolumeButton(player: _player, onToggleMute: _toggleMute),
           if (_window.supported) IconButton(tooltip: '全屏 (F / 双击)', onPressed: _toggleImmersive, icon: const Icon(Icons.fullscreen_rounded)),
           if (_mobile != null) IconButton(key: const Key('live-fullscreen'), tooltip: '全屏', onPressed: _toggleImmersive, icon: const Icon(Icons.fullscreen_rounded)),
@@ -1090,6 +1263,7 @@ class _LivePageState extends State<LivePage> {
                     ),
                   ),
                 const Spacer(),
+                _playerChoiceButton(onVideo: true),
                 if (_mobile!.pipSupported)
                   IconButton(tooltip: '小窗播放', onPressed: _enterPip, icon: const Icon(Icons.picture_in_picture_alt_rounded, color: Colors.white)),
                 IconButton(tooltip: '全屏', onPressed: _toggleImmersive, icon: const Icon(Icons.fullscreen_rounded, color: Colors.white)),
@@ -1194,8 +1368,7 @@ class _LivePageState extends State<LivePage> {
             ),
           ),
         ),
-        if (_mobile != null)
-          IgnorePointer(
+        IgnorePointer(
             ignoring: !shown,
             child: AnimatedOpacity(
               opacity: shown ? 1 : 0,
@@ -1206,7 +1379,8 @@ class _LivePageState extends State<LivePage> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (_mobile!.pipSupported)
+                      _playerChoiceButton(onVideo: true),
+                      if (_mobile?.pipSupported == true)
                         IconButton(tooltip: '小窗播放', onPressed: _enterPip, icon: const Icon(Icons.picture_in_picture_alt_rounded, color: Colors.white)),
                       IconButton(
                         key: const Key('live-exit-fullscreen'),

@@ -8,6 +8,8 @@ import 'package:media_kit/media_kit.dart';
 import '../engine/engine_client.dart';
 import '../engine/media_extras_api.dart';
 import '../engine/vod_models.dart';
+import '../mobile/native_video_player.dart';
+import '../player_backend.dart';
 import '../settings.dart';
 import '../ui/tv/tv_focus.dart';
 
@@ -19,10 +21,13 @@ abstract class MpvProperties {
 
 /// Sets a libmpv property, where the player has them (not on the web, quietly nothing in a fake without them).
 Future<void> setMpvProperty(Player player, String name, String value) async {
-  final platform = player.platform;
+  final platform = activePlaybackPlatform(player);
   try {
-    if (platform is NativePlayer) {
-      await platform.setProperty(name, value);
+    final session = PlaybackSession.forPlayer(player);
+    if (session != null && name.startsWith('sub-')) {
+      await session.setSubtitleStyle(name, value);
+    } else if (platform is NativePlayer) {
+      await writeNativeMpvProperty(platform, name, value);
     } else if (platform is MpvProperties) {
       await (platform as MpvProperties).setMpvProperty(name, value);
     }
@@ -99,6 +104,7 @@ class PlayerTracks extends ChangeNotifier {
   /// The site's subtitles for the video playing, and files the user loaded for it.
   List<ExternalSubtitle> external = const [];
   final local = <ExternalSubtitle>[];
+  final _localText = <String, String>{};
 
   /// Seconds the subtitles are shown later (negative: earlier) than they say.
   double delay = 0;
@@ -118,6 +124,11 @@ class PlayerTracks extends ChangeNotifier {
   String _wantSubtitle = '';
   String _wantAudio = '';
   bool _pending = false;
+  int _generation = 0;
+  String _restoreId = '';
+  Tracks? _oldTracks;
+  int _oldAudioIndex = -1;
+  int _oldSubtitleIndex = -1;
 
   /// Titles of the tracks this page added to the player (the site's and local files), by what they show.
   final _added = <String, String>{};
@@ -167,8 +178,13 @@ class PlayerTracks extends ChangeNotifier {
 
   /// A new video is being opened: its own subtitles from [subtitles], what to choose from the history.
   void opened(List<ExternalSubtitle> subtitles, {String subtitle = '', String audio = ''}) {
+    ++_generation;
     external = subtitles;
     local.clear();
+    _localText.clear();
+    _restoreId = '';
+    _oldTracks = player.state.tracks;
+    _oldAudioIndex = _oldSubtitleIndex = -1;
     _added.clear();
     selected = '';
     _audio = '';
@@ -181,24 +197,68 @@ class PlayerTracks extends ChangeNotifier {
     _tracksChanged();
   }
 
+  /// Capture the user's choices before replacing this episode's decoder. IDs for
+  /// in-stream tracks belong to a backend, but language/title and sidecar URLs survive.
+  int prepareReopen() {
+    final subtitle = subtitleChoice;
+    final audio = audioChoice;
+    _oldTracks = player.state.tracks;
+    if (_audio.isNotEmpty) _oldAudioIndex = audioTracks.indexWhere((t) => t.id == _audio);
+    if (selected.isNotEmpty) _oldSubtitleIndex = internalSubtitles.indexWhere((t) => 'int:${t.id}' == selected);
+    if (subtitle.isNotEmpty) _wantSubtitle = subtitle;
+    if (audio.isNotEmpty) _wantAudio = audio;
+    if (selected.startsWith('local:') || selected.startsWith('ext:')) {
+      _restoreId = selected;
+    } else if (selected.isNotEmpty) {
+      _restoreId = '';
+    }
+    _pending = false;
+    _added.clear();
+    _audio = '';
+    selected = '';
+    return ++_generation;
+  }
+
+  /// Called after the replacement player has opened the media and reset its old
+  /// tracks. Later track events also wake restoration when open returns early.
+  void finishReopen(int generation) {
+    if (generation != _generation) return;
+    _pending = true;
+    _tracksChanged();
+    unawaited(setMpvProperty(player, 'sub-delay', delay.toStringAsFixed(2)));
+  }
+
   void _tracksChanged() {
     final tracks = player.state.tracks;
     // Applied once the media is in: it has a picture or a sound of its own.
-    if (_pending && (tracks.video.length > 2 || tracks.audio.length > 2)) {
+    if (_pending && !identical(tracks, _oldTracks) && (tracks.video.length > 2 || tracks.audio.length > 2)) {
       _pending = false;
+      _oldTracks = null;
       unawaited(_applyRemembered());
     }
     notifyListeners();
   }
 
   Future<void> _applyRemembered() async {
+    final generation = _generation;
     final want = _wantSubtitle;
-    if (want == 'off') {
+    final sidecar = _restoreId;
+    _restoreId = '';
+    if (sidecar.startsWith('local:')) {
+      final sub = local.where((item) => item.url == sidecar).firstOrNull;
+      if (sub != null) await selectLocal(sub, announce: false);
+    } else if (sidecar.startsWith('ext:')) {
+      final sub = external.where((item) => 'ext:${item.url}' == sidecar).firstOrNull;
+      if (sub != null) await selectExternal(sub, announce: false);
+    } else if (want == 'off') {
       await _select('off', SubtitleTrack.no());
     } else if (want.isNotEmpty) {
       final key = want.substring(want.indexOf(':') + 1);
       final byLang = want.startsWith('lang:');
-      final internal = internalSubtitles.where((t) => byLang ? t.language == key : t.title == key).firstOrNull;
+      final candidates = internalSubtitles;
+      final old = _oldSubtitleIndex >= 0 && _oldSubtitleIndex < candidates.length ? candidates[_oldSubtitleIndex] : null;
+      bool matches(SubtitleTrack t) => byLang ? t.language == key : (t.title ?? '') == key;
+      final internal = old != null && matches(old) ? old : candidates.where(matches).firstOrNull ?? old;
       final ext = external.where((s) => byLang ? s.lang == key : s.name == key).firstOrNull;
       if (internal != null) {
         await selectInternal(internal, announce: false);
@@ -209,20 +269,41 @@ class PlayerTracks extends ChangeNotifier {
       // Like TVBox: the site's subtitle shows when the stream has none of its own.
       await selectExternal(external.first, announce: false);
     }
+    if (generation != _generation) return;
     final wantAudio = _wantAudio;
     if (wantAudio.isNotEmpty) {
       final key = wantAudio.substring(wantAudio.indexOf(':') + 1);
       final byLang = wantAudio.startsWith('lang:');
-      final track = audioTracks.where((t) => byLang ? t.language == key : t.title == key).firstOrNull;
+      final candidates = audioTracks;
+      final old = _oldAudioIndex >= 0 && _oldAudioIndex < candidates.length ? candidates[_oldAudioIndex] : null;
+      bool matches(AudioTrack t) => byLang ? t.language == key : (t.title ?? '') == key;
+      final track = old != null && matches(old) ? old : candidates.where(matches).firstOrNull ?? old;
       if (track != null) await selectAudio(track, announce: false);
     }
   }
 
-  Future<void> _select(String id, SubtitleTrack track) async {
+  Future<bool> _select(String id, SubtitleTrack track, {String? format}) async {
+    final generation = _generation;
+    final previous = selected;
     selected = id;
-    if (id != 'off') _lastShown = id;
     notifyListeners();
-    await player.setSubtitleTrack(track);
+    try {
+      final platform = activePlaybackPlatform(player);
+      if (platform is NativeVideoPlayer && (track.uri || track.data)) {
+        await platform.addSubtitle(track, format);
+      } else {
+        await player.setSubtitleTrack(track);
+      }
+    } on PlatformException catch (error) {
+      if (generation != _generation) return false;
+      if (selected == id) selected = previous;
+      onNotice?.call('无法切换字幕：${error.message ?? error.code}');
+      notifyListeners();
+      return false;
+    }
+    if (generation != _generation) return false;
+    if (id != 'off') _lastShown = id;
+    return true;
   }
 
   String subtitleLabel(SubtitleTrack t) {
@@ -244,19 +325,20 @@ class PlayerTracks extends ChangeNotifier {
   }
 
   Future<void> selectOff() async {
-    await _select('off', SubtitleTrack.no());
+    if (!await _select('off', SubtitleTrack.no())) return;
     onNotice?.call('字幕已关闭');
   }
 
   Future<void> selectInternal(SubtitleTrack track, {bool announce = true}) async {
-    await _select('int:${track.id}', track);
+    if (!await _select('int:${track.id}', track)) return;
     if (announce) onNotice?.call('字幕：${subtitleLabel(track)}');
   }
 
   /// A subtitle from outside: added to the player the first time, chosen by its track afterwards.
   Future<void> selectExternal(ExternalSubtitle sub, {bool announce = true}) async {
     final id = 'ext:${sub.url}';
-    await _select(id, _trackFor(id, sub.name, sub.lang) ?? SubtitleTrack.uri(sub.url, title: _titleFor(id, sub.name), language: sub.lang.isEmpty ? null : sub.lang));
+    final track = _trackFor(id, sub.name, sub.lang) ?? SubtitleTrack.uri(sub.url, title: _titleFor(id, sub.name), language: sub.lang.isEmpty ? null : sub.lang);
+    if (!await _select(id, track, format: sub.format)) return;
     if (announce) onNotice?.call('字幕：${sub.name}');
   }
 
@@ -283,6 +365,7 @@ class PlayerTracks extends ChangeNotifier {
 
   /// Asks for a subtitle file, has the engine turn it into UTF-8 text the player reads, and shows it.
   Future<void> loadFile() async {
+    final generation = _generation;
     final PickedFile? file;
     try {
       file = await (pickFile ?? filePicker)('字幕', const ['srt', 'ass', 'ssa', 'vtt', 'lrc', 'ttml', 'dfxp', 'xml', 'json', 'sub', 'txt']);
@@ -290,7 +373,7 @@ class PlayerTracks extends ChangeNotifier {
       onNotice?.call('打不开文件选择窗口：$e');
       return;
     }
-    if (file == null) return;
+    if (file == null || generation != _generation) return;
     final ConvertedSubtitle converted;
     try {
       converted = await client.convertSubtitle(file.name, file.bytes);
@@ -298,18 +381,20 @@ class PlayerTracks extends ChangeNotifier {
       onNotice?.call('字幕文件读不出来：$e');
       return;
     }
+    if (generation != _generation) return;
     final sub = ExternalSubtitle(name: file.name, format: converted.format, url: 'local:${local.length}');
     local.add(sub);
+    _localText[sub.url] = converted.text;
     final id = sub.url;
-    await _select(id, SubtitleTrack.data(converted.text, title: _titleFor(id, sub.name)));
+    if (!await _select(id, SubtitleTrack.data(converted.text, title: _titleFor(id, sub.name)), format: converted.format)) return;
     onNotice?.call('字幕：${sub.name}');
   }
 
-  Future<void> selectLocal(ExternalSubtitle sub) async {
-    final track = _trackFor(sub.url, sub.name, '');
-    if (track == null) return;
-    await _select(sub.url, track);
-    onNotice?.call('字幕：${sub.name}');
+  Future<void> selectLocal(ExternalSubtitle sub, {bool announce = true}) async {
+    final text = _localText[sub.url];
+    final track = _trackFor(sub.url, sub.name, '') ?? (text == null ? null : SubtitleTrack.data(text, title: _titleFor(sub.url, sub.name)));
+    if (track == null || !await _select(sub.url, track, format: sub.format)) return;
+    if (announce) onNotice?.call('字幕：${sub.name}');
   }
 
   Future<void> selectAudio(AudioTrack track, {bool announce = true}) async {
@@ -408,7 +493,13 @@ class PlayerTracks extends ChangeNotifier {
 
   Future<void> stepDelay(double by) => setDelay(delay + by);
 
+  bool get supportsSubtitleDelay => activePlaybackPlatform(player) is! NativeVideoPlayer;
+
   Future<void> setDelay(double seconds) async {
+    if (!supportsSubtitleDelay) {
+      onNotice?.call('使用 mpv 内核可以调整字幕时间');
+      return;
+    }
     delay = (seconds * 10).round() / 10;
     notifyListeners();
     onNotice?.call('字幕${delay == 0 ? '同步（无偏移）' : delayLabel(delay)}');
@@ -458,6 +549,7 @@ class PlayerTracks extends ChangeNotifier {
 
   @override
   void dispose() {
+    ++_generation;
     for (final s in _subs) {
       s.cancel();
     }
@@ -526,15 +618,17 @@ class TracksPanel extends StatelessWidget {
               alignment: Alignment.centerLeft,
               child: OutlinedButton.icon(onPressed: tracks.loadFile, icon: const Icon(Icons.file_open_outlined), label: const Text('从本地文件加载…')),
             ),
-            heading('字幕时间（Z 提前 / X 延后）'),
-            _Stepper(
-              label: PlayerTracks.delayLabel(tracks.delay),
-              minusTooltip: '提前 0.5 秒 (Z)',
-              plusTooltip: '延后 0.5 秒 (X)',
-              onMinus: () => tracks.stepDelay(-PlayerTracks.delayStep),
-              onPlus: () => tracks.stepDelay(PlayerTracks.delayStep),
-              trailing: TextButton(onPressed: tracks.delay == 0 ? null : () => tracks.setDelay(0), child: const Text('归零')),
-            ),
+            if (tracks.supportsSubtitleDelay) ...[
+              heading('字幕时间（Z 提前 / X 延后）'),
+              _Stepper(
+                label: PlayerTracks.delayLabel(tracks.delay),
+                minusTooltip: '提前 0.5 秒 (Z)',
+                plusTooltip: '延后 0.5 秒 (X)',
+                onMinus: () => tracks.stepDelay(-PlayerTracks.delayStep),
+                onPlus: () => tracks.stepDelay(PlayerTracks.delayStep),
+                trailing: TextButton(onPressed: tracks.delay == 0 ? null : () => tracks.setDelay(0), child: const Text('归零')),
+              ),
+            ],
             heading('字幕大小'),
             _Stepper(
               label: '${(tracks.scale * 100).round()}%',

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:media_kit/media_kit.dart';
 
 import 'pages/seek_bar.dart' show BufferedRange;
+import 'player_backend.dart';
 import 'player_cache_stub.dart' if (dart.library.io) 'player_cache_io.dart' as impl;
 
 /// What libmpv holds of the media it plays.
@@ -46,7 +47,7 @@ class PlayerCache {
 
   /// Before the player opens a media: sets libmpv's cache up for where the video comes from.
   static Future<void> prepare(Player player, {required bool engineCached}) async {
-    final native = player.platform;
+    final native = activePlaybackPlatform(player);
     if (native is! NativePlayer) return;
     final dir = engineCached ? null : impl.playerCacheDir();
     final options = <String, String>{
@@ -63,20 +64,20 @@ class PlayerCache {
       'network-timeout': engineCached ? '30' : '5',
     };
     for (final option in options.entries) {
-      await native.setProperty(option.key, option.value);
+      await writeNativeMpvProperty(native, option.key, option.value);
     }
   }
 
   /// What libmpv holds right now. Empty for a player that is not libmpv, except for its read-ahead.
   static Future<PlayerCacheState> read(Player player) async {
-    final native = player.platform;
+    final native = activePlaybackPlatform(player);
     if (native is! NativePlayer) {
       final position = player.state.position;
       final buffer = player.state.buffer;
       return PlayerCacheState(ranges: [if (buffer > position) (start: position, end: buffer)]);
     }
     try {
-      final state = jsonDecode(await native.getProperty('demuxer-cache-state')) as Map<String, dynamic>;
+      final state = jsonDecode(await readNativeMpvProperty(native, 'demuxer-cache-state')) as Map<String, dynamic>;
       Duration seconds(Object? v) => Duration(microseconds: ((v as num) * 1e6).round());
       return PlayerCacheState(
         ranges: [

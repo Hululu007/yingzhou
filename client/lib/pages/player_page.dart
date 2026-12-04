@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -17,6 +18,9 @@ import '../engine/media_extras_api.dart';
 import '../engine/models.dart' show EngineException;
 import '../engine/source_finder.dart';
 import '../engine/vod_models.dart';
+import '../external_playback.dart';
+import '../mobile/native_video_player.dart';
+import '../playback_preferences.dart';
 import '../player_backend.dart';
 import '../player_cache.dart';
 import '../remote/remote_host.dart';
@@ -33,6 +37,7 @@ import 'browse_page.dart' show errorText;
 import 'danmaku_layer.dart';
 import 'danmaku_panel.dart';
 import 'osd_clock_settings.dart';
+import 'playback_options.dart';
 import 'player_dev.dart';
 import 'player_dial.dart';
 import 'player_info.dart';
@@ -45,7 +50,7 @@ import 'touch_gestures.dart';
 part 'player_remote.dart';
 part 'player_tv.dart';
 
-/// Full-window player: resolves the episode through the engine, plays it with media_kit (libmpv on desktop),
+/// Full-window player: resolves the episode through the engine, opens it in the selected playback backend,
 /// and draws its own controls so they work the same with mouse, touch and keyboard.
 ///
 /// Desktop conventions: click pauses, double-click / F toggles fullscreen, Esc leaves fullscreen, the wheel and
@@ -69,7 +74,7 @@ part 'player_tv.dart';
 enum _PlayerPanel { episodes, tracks, danmaku, chain, info, lines, speed, more }
 
 class PlayerPage extends StatefulWidget {
-  const PlayerPage({super.key, required this.detail, required this.line, required this.episode, this.startPosition, this.sources});
+  const PlayerPage({super.key, required this.detail, required this.line, required this.episode, this.startPosition, this.sources, this.playbackOptions, this.openExternal = false});
 
   final VodDetail detail;
   final int line;
@@ -81,6 +86,8 @@ class PlayerPage extends StatefulWidget {
   /// What may be done when no line of the title plays: move on to another site's copy (the detail page's search).
   /// Null for offline and drive playback.
   final PlayerSources? sources;
+  final PlaybackPreferences? playbackOptions;
+  final bool openExternal;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -108,6 +115,13 @@ class _PlayerPageState extends State<PlayerPage> {
   /// The sources tried for the episode under way (keys from [sourceKey]); emptied when another episode is chosen.
   final _triedSources = <String>{};
   late final PlayerBackend _backend = AppScope.read(context).playerBackend();
+  PlaybackSession? get _session => PlaybackSession.forPlayer(_player);
+  late PlaybackPreferences _options;
+  bool _compatibilityTried = false;
+  bool _externalNext = false;
+  bool _externalOpen = false;
+  bool _frameSeen = false;
+  bool _playOnOpen = true;
   late final EngineClient _client;
   final _focus = FocusNode();
 
@@ -271,7 +285,11 @@ class _PlayerPageState extends State<PlayerPage> {
   Episode get _currentEpisode => _currentLine.episodes[_episode];
   bool get _hasNext => _episode + 1 < _currentLine.episodes.length;
   bool get _hasPrevious => _episode > 0;
-  bool get _started => _advances > 0;
+  bool get _expectsVideoFrame {
+    final session = _session;
+    return session != null && session.reportsFirstFrame && !session.audioOnly;
+  }
+  bool get _started => _expectsVideoFrame ? _frameSeen : _advances > 0;
   bool get _desktop => DesktopWindow.isDesktop;
   DesktopWindow get _window => DesktopWindow.instance;
 
@@ -281,6 +299,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final app = AppScope.read(context);
     _client = app.client;
     _settings = app.settings;
+    _options = widget.playbackOptions ?? PlaybackPreferences.load(_settings);
+    _externalNext = widget.openExternal;
     _userMode = app.userMode;
     _probes = app.lineProbes..addListener(_probesChanged);
     final savedVolume = double.tryParse(_settings.getString(_volumeKey) ?? '');
@@ -324,10 +344,12 @@ class _PlayerPageState extends State<PlayerPage> {
         if (_seekingTo != null && (p - _seekingTo!).abs() < const Duration(seconds: 2)) _clearSeekingTo();
         // Moving on from somewhere past zero: frames are coming (a jump to the resume point alone is not that).
         if (_lastPosition > Duration.zero && p > _lastPosition) {
-          if (_advances == 0) _firstPicture();
+          if (!_expectsVideoFrame && _advances == 0) _firstPicture();
           _advances++;
-          _watchdog?.cancel();
-          _watchdog = null;
+          if (_started) {
+            _watchdog?.cancel();
+            _watchdog = null;
+          }
         }
         _lastPosition = p;
       }),
@@ -335,9 +357,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _saveTimer = Timer.periodic(const Duration(seconds: 10), (_) => _saveProgress());
     _subs.add(
       _player.stream.error.listen((e) {
+        if (!mounted || _externalOpen || _error != null || _sinceOpen == null) return;
+        if (_session?.reportsFirstFrame == true) {
+          if (!_tryCompatibility()) _lineFailed(_started ? '播放中断' : '无法播放', '播放出错：$e');
+          return;
+        }
         // Stopping or replacing the media emits errors (e.g. "empty src" on web), and so does a stream that carries
         // on regardless (a bad frame, a lost segment). The line is given up only if nothing moves afterwards.
-        if (!mounted || _opening || _error != null || _errorCheck != null) return;
+        if (_opening || _errorCheck != null) return;
         final seq = _requestSeq;
         final seen = _advances;
         _errorCheck = Timer(seen > 0 ? _stallGrace : _loadGrace, () {
@@ -351,6 +378,15 @@ class _PlayerPageState extends State<PlayerPage> {
         });
       }),
     );
+    if (_session case final session?) {
+      _subs.add(session.firstFrame.listen((_) {
+        if (!mounted || _frameSeen || _sinceOpen == null || _externalOpen) return;
+        _frameSeen = true;
+        _watchdog?.cancel();
+        _watchdog = null;
+        _firstPicture();
+      }));
+    }
     _bufferWatch = Timer.periodic(const Duration(seconds: 1), (_) => _readBuffered());
     _tracks = PlayerTracks(player: _player, client: _client, settings: _settings, onNotice: (text) => _showOsd(text, const Duration(seconds: 2)));
     _danmakuPrefs = DanmakuPrefs(_settings)..addListener(_danmakuPrefsChanged);
@@ -580,8 +616,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _saveProgress();
     // Nothing that was under way counts any more, and nothing keeps loading behind the error.
     ++_requestSeq;
+    _sinceOpen = null;
     _player.stop().catchError((Object _) {});
     setState(() {
+      if (_line != _originLine || _episode != _originEpisode) _played = null;
       _line = _originLine;
       _episode = _originEpisode;
       _resumeAt = resume;
@@ -665,6 +703,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _watchdog = null;
       if (!mounted || seq != _requestSeq || _started || _error != null || _player.state.completed) return;
       if (_player.state.playing) {
+        // A known video track with an advancing clock and no rendered frame can have a broken output surface.
+        if (_expectsVideoFrame && _advances > 0 && (_player.state.width ?? 0) > 0 && _tryCompatibility(missingFrame: true)) return;
         _lineFailed('没有画面', '等了 ${timeout.inSeconds} 秒还没有画面');
       } else {
         // Paused before anything showed: that is the user's doing. Look again later.
@@ -688,6 +728,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _resumeAt = _pendingSeek = resume;
     _opening = true;
     _switching.opening();
+    _compatibilityTried = false;
+    _frameSeen = false;
+    _externalOpen = false;
     _clearSeekingTo();
     _cacheKey = '';
     _engineRanges = const [];
@@ -716,6 +759,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // Read before anything is awaited: the page may be gone by then.
     final fetchDirect = AppScope.read(context).fetchDirect;
     await _player.stop();
+    if (!mounted || seq != _requestSeq) return;
     final PlayInfo info;
     final asked = Stopwatch()..start();
     try {
@@ -753,24 +797,135 @@ class _PlayerPageState extends State<PlayerPage> {
     await _historyRead;
     if (!mounted || seq != _requestSeq) return;
     _tracks.opened(info.subtitles, subtitle: subtitle.isNotEmpty ? subtitle : _savedSubtitle, audio: audio.isNotEmpty ? audio : _savedAudio);
+    if (_externalNext || _options.externalByDefault) {
+      _externalNext = false;
+      await _openElsewhere(info, seq);
+      return;
+    }
     unawaited(_loadDanmaku());
     await _startPlayer(seq, info.url, info.headers, engineCached: !direct && (info.cache.isNotEmpty || info.download.isNotEmpty));
   }
 
   /// Hands [url] to the player; what the player keeps of the video depends on whether the engine keeps it too.
-  Future<void> _startPlayer(int seq, String url, Map<String, String> headers, {required bool engineCached}) async {
+  Future<void> _startPlayer(int seq, String url, Map<String, String> headers, {required bool engineCached, bool play = true}) async {
+    _playOnOpen = play;
     try {
-      await PlayerCache.prepare(_player, engineCached: engineCached);
+      final session = _session;
+      if (session != null) await session.select(_compatibilityTried ? _options.copyWith(kernel: PlaybackKernel.mpv, decoder: PlaybackDecoder.auto, renderer: PlaybackRenderer.auto) : _options);
       if (!mounted || seq != _requestSeq) return;
+      await PlayerCache.prepare(_player, engineCached: engineCached);
+      if (_tvUi.aspect != '-1') await _applyTvAspect(_tvUi.aspect);
+      if (!mounted || seq != _requestSeq) return;
+      // The engine can carry arbitrary source headers for AVPlayer on both the playlist and its segments.
+      final relay = _played?.relay ?? '';
+      final useAppleRelay = session?.kernel == PlaybackKernel.avplayer && headers.isNotEmpty && relay.isNotEmpty;
+      if (useAppleRelay) {
+        _onRelay = true;
+        _cacheKey = _played!.cache;
+      }
       _sinceOpen = Stopwatch()..start();
-      await _player.open(Media(url, httpHeaders: headers));
+      await _player.open(Media(useAppleRelay ? relay : url, httpHeaders: useAppleRelay ? const {} : headers), play: play);
     } catch (e) {
-      if (mounted && seq == _requestSeq) _lineFailed('无法播放', '播放出错：$e');
+      if (mounted && seq == _requestSeq && !_tryCompatibility()) _lineFailed('无法播放', '播放出错：$e');
       return;
     }
     if (!mounted || seq != _requestSeq) return;
     _opening = false;
-    _armWatchdog(seq);
+    if (!_started) _armWatchdog(seq);
+  }
+
+  bool _tryCompatibility({bool missingFrame = false}) {
+    final session = _session;
+    if (_played == null || session == null || _options.kernel != PlaybackKernel.auto || _compatibilityTried || session.kernel == PlaybackKernel.mpv) return false;
+    if (!missingFrame && !session.compatibilityFailure) return false;
+    _compatibilityTried = true;
+    _showOsd('这个格式改用兼容播放器', const Duration(seconds: 3));
+    unawaited(_reopenCurrent(play: _opening || !_started ? _playOnOpen : _player.state.playing));
+    return true;
+  }
+
+  Future<void> _reopenCurrent({required bool play}) async {
+    final info = _played;
+    if (info == null) return;
+    final seq = ++_requestSeq;
+    final position = _reached();
+    final restoreTracks = _tracks.prepareReopen();
+    _resumeAt = _pendingSeek = position;
+    _watchdog?.cancel();
+    _errorCheck?.cancel();
+    _errorCheck = null;
+    _sinceOpen = null;
+    _firstFrameMs = null;
+    _lastPosition = Duration.zero;
+    _advances = 0;
+    _frameSeen = false;
+    _opening = true;
+    setState(() {
+      _error = null;
+      _externalOpen = false;
+      _status = '正在切换播放器…';
+    });
+    await _player.stop();
+    if (!mounted || seq != _requestSeq) return;
+    if (!_danmakuAsked) unawaited(_loadDanmaku());
+    await _startPlayer(seq, _onRelay ? info.relay : info.url, info.headers, engineCached: (_onRelay || info.relay.isEmpty) && (info.cache.isNotEmpty || info.download.isNotEmpty), play: play);
+    if (mounted && seq == _requestSeq) _tracks.finishReopen(restoreTracks);
+  }
+
+  Future<void> _openElsewhere(PlayInfo info, int seq) async {
+    final playing = _player.state.playing;
+    final position = _reached();
+    final canResumeHere = !_opening && !_externalOpen && _error == null && _sinceOpen != null;
+    _watchdog?.cancel();
+    _errorCheck?.cancel();
+    _errorCheck = null;
+    try {
+      await _player.pause();
+      if (!mounted || seq != _requestSeq) return;
+      await openExternalPlayback(_onRelay ? info.relay : info.url, headers: info.headers, relay: info.relay, title: '${_detail.name} · ${_currentEpisode.name}', position: position);
+      if (!mounted || seq != _requestSeq) return;
+      _resumeAt = position;
+      _opening = false;
+      setState(() { _externalOpen = true; _error = null; _panel = null; _tvUi.dialOpen = false; });
+    } catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      if (canResumeHere) {
+        if (playing) await _player.play();
+        if (!mounted || seq != _requestSeq) return;
+        if (!_started) _armWatchdog(seq);
+        _showOsd('无法打开其他播放器：${errorText(e)}', const Duration(seconds: 5));
+      } else {
+        _opening = false;
+        setState(() { _error = '无法打开其他播放器：${errorText(e)}'; _status = null; });
+      }
+    }
+  }
+
+  Future<void> _choosePlayback() async {
+    final choice = await showPlaybackOptions(context, initial: _options);
+    if (!mounted || choice == null) return;
+    final info = _played;
+    if (choice.external) {
+      if (info != null) {
+        await _openElsewhere(info, ++_requestSeq);
+      } else if (_error != null) {
+        _externalNext = true;
+        _retry();
+      } else {
+        _externalNext = true;
+      }
+      return;
+    }
+    final changed = choice.options != _options || _externalOpen || _compatibilityTried || _error != null;
+    _externalNext = false;
+    _options = choice.options.copyWith(externalByDefault: false);
+    _compatibilityTried = false;
+    if (!changed) return;
+    if (info != null) {
+      await _reopenCurrent(play: _player.state.playing || _opening || _error != null || _externalOpen);
+    } else if (_error != null) {
+      _retry();
+    }
   }
 
   /// Fetching the video from the source did not work (a source that only accepts the engine's address, `hosts`
@@ -782,7 +937,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _errorCheck?.cancel();
     _errorCheck = null;
     final resume = _reached();
+    final restoreTracks = _tracks.prepareReopen();
     _onRelay = true;
+    _frameSeen = false;
+    _sinceOpen = null;
     _advances = 0;
     _lastPosition = Duration.zero;
     _resumeAt = _pendingSeek = resume;
@@ -797,6 +955,7 @@ class _PlayerPageState extends State<PlayerPage> {
     await _player.stop();
     if (!mounted || seq != _requestSeq) return;
     await _startPlayer(seq, info.relay, info.headers, engineCached: info.cache.isNotEmpty);
+    if (mounted && seq == _requestSeq) _tracks.finishReopen(restoreTracks);
   }
 
   void _log(DevLevel level, String module, String message, [Map<String, String> detail = const {}]) =>
@@ -809,7 +968,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (ms == null) return;
     _firstFrameMs = ms;
     _log(DevLevel.info, '播放器', '${_lineLabel(_line)} 出画面 · $ms ms');
-    if ((_chainOpen || _infoOpen) && mounted) setState(() {});
+    if ((_session?.reportsFirstFrame == true || _chainOpen || _infoOpen) && mounted) setState(() {});
   }
 
   /// 播放信息, in every mode (player_info.dart): how the picture is doing and where it comes from, in plain words.
@@ -1280,11 +1439,20 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _buildStatus() {
+    if (_externalOpen) {
+      return Center(child: TvAutofocus(child: FilledButton.tonalIcon(
+        icon: const Icon(Icons.play_arrow_rounded), label: const Text('在映舟中继续播放'),
+        onPressed: () {
+          _options = _options.copyWith(externalByDefault: false);
+          _reopenCurrent(play: true);
+        },
+      )));
+    }
     return StreamBuilder<bool>(
       stream: _player.stream.buffering,
       initialData: false,
       builder: (context, snap) {
-        final playingStarted = _player.state.duration > Duration.zero;
+        final playingStarted = _session?.reportsFirstFrame == true ? _started : _player.state.duration > Duration.zero;
         final text = _error ?? (snap.data == true || !playingStarted ? _status : null);
         if (text == null) return const SizedBox.shrink();
         return Center(
@@ -1317,6 +1485,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   alignment: WrapAlignment.center,
                   children: [
                     TvAutofocus(child: FilledButton.tonal(onPressed: _retry, child: const Text('重试'))),
+                    OutlinedButton(onPressed: _choosePlayback, child: const Text('换个播放器')),
                     // The lines stay the user's to choose from when the page has run out of them.
                     if (_detail.lines.length > 1) OutlinedButton(onPressed: () => setState(() => _panelOpen = true), child: const Text('换线路')),
                   ],
@@ -1433,6 +1602,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 const Spacer(),
                 if (_desktop) _VolumeControl(player: _player, onToggleMute: _toggleMute),
                 _SpeedButton(player: _player, speeds: _speeds),
+                _backendButton(),
                 if (_dev) ...[
                   TextButton(key: const Key('stats-button'), onPressed: _toggleStats, child: Text('统计', style: TextStyle(color: _statsOpen ? TvColors.coral : Colors.white))),
                   TextButton(key: const Key('chain-button'), onPressed: _openChain, child: const Text('链路', style: TextStyle(color: Colors.white))),
@@ -1822,6 +1992,7 @@ class _PlayerPageState extends State<PlayerPage> {
       onNext: _hasNext ? () => _playEpisode(_episode + 1) : null,
       onPip: mobile.pipSupported && !compact ? _enterPip : null,
       actions: [
+        _backendButton(),
         if (_dev) ...[
           TextButton(key: const Key('stats-button'), onPressed: _toggleStats, child: Text('统计', style: TextStyle(color: _statsOpen ? TvColors.coral : Colors.white))),
           TextButton(key: const Key('chain-button'), onPressed: () => _openPanel(chain: true), child: const Text('链路', style: TextStyle(color: Colors.white))),
@@ -1845,6 +2016,11 @@ class _PlayerPageState extends State<PlayerPage> {
       ],
     );
   }
+
+  Widget _backendButton() => IconButton(
+    key: const Key('playback-backend'), tooltip: '切换播放器', onPressed: _choosePlayback,
+    icon: const Icon(Icons.video_settings_rounded, color: Colors.white),
+  );
 
   void _openPanel({bool episodes = false, bool tracks = false, bool danmaku = false, bool chain = false, bool info = false}) {
     setState(() {
@@ -1908,6 +2084,7 @@ class _PlayerPageState extends State<PlayerPage> {
         PhoneAction(key: const Key('phone-danmaku-panel'), icon: Icons.tune_rounded, label: '弹幕设置', onPressed: () => _openPanel(danmaku: true)),
         PhoneAction(key: const Key('phone-tracks'), icon: Icons.subtitles_outlined, label: '字幕', onPressed: () => _openPanel(tracks: true)),
         PhoneAction(key: const Key('phone-info'), icon: Icons.info_outline_rounded, label: '信息', onPressed: () => _openPanel(info: true)),
+        PhoneAction(key: const Key('phone-backend'), icon: Icons.video_settings_rounded, label: '播放器', onPressed: _choosePlayback),
         if (mobile.pipSupported) PhoneAction(icon: Icons.picture_in_picture_alt_rounded, label: '小窗', onPressed: _enterPip),
       ],
       panel: _switchingShown
